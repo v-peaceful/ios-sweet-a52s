@@ -107,8 +107,20 @@ jobs:
               echo "::error::the installer file is $SIZE bytes, not $XCODE_154_SIZE: it is not used"
               exit 1
             fi
-            echo "$XCODE_154_SHA1 $XIP" | shasum -a 1 -c -
-            echo "$XCODE_154_SHA256 $XIP" | shasum -a 256 -c -
+            # Compare the values directly. The Mac's shasum refused the
+            # line "digest  file" that its Linux counterpart accepts
+            # (run 49133649942: "no properly formatted SHA checksum
+            # lines found"), so its check-file mode is not used.
+            check() {
+              got=$(shasum -a "$1" "$XIP" | awk '{print $1}')
+              if [ "$got" != "$2" ]; then
+                echo "::error::$3 of the installer is $got, not $2: it is not used"
+                exit 1
+              fi
+              echo "$3 ok ($got)"
+            }
+            check 1 "$XCODE_154_SHA1" "SHA-1"
+            check 256 "$XCODE_154_SHA256" "SHA-256"
             # stdin is closed, so nothing can wait for an answer.
             # --no-superuser keeps xcodes from asking for the macOS
             # password and from the first-launch steps (the simulator
