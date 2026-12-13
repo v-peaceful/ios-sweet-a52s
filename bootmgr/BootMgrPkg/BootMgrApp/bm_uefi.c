@@ -592,6 +592,10 @@ bm_uefi_framebuffer (
 
 STATIC EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *mKeyDevices[BM_KEY_DEVICES];
 STATIC UINTN                  mKeyDeviceCount;
+/* What the search for the drivers saw, for the log. */
+STATIC UINTN                  mKeyFound;       /* handles with the extended protocol */
+STATIC UINTN                  mKeySkipped;     /* of those, the console's own handle */
+STATIC UINTN                  mKeyRegistered;  /* key notifications the drivers accepted */
 STATIC EFI_KEY_DATA           mNotifiedKey;
 STATIC volatile BOOLEAN      mNotified;
 STATIC EFI_INPUT_KEY         mLastKey;
@@ -702,6 +706,9 @@ bm_uefi_init_keys (
 		mKeyCandidates[Candidate] = bm_uefi_key_candidates (Candidate);
 	}
 	mKeyDeviceCount = 0;
+	mKeyFound       = 0;
+	mKeySkipped     = 0;
+	mKeyRegistered  = 0;
 	mNotified       = FALSE;
 	mHaveLastKey    = FALSE;
 	mHaveSeen       = FALSE;
@@ -713,22 +720,28 @@ bm_uefi_init_keys (
 	}
 	for (UINTN Index = 0; Index < Count && mKeyDeviceCount < BM_KEY_DEVICES; Index++) {
 		EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *Ex     = NULL;
-		VOID                              *Plain  = NULL;
 
 		Status = gBS->HandleProtocol (Handles[Index],
 					      &gEfiSimpleTextInputExProtocolGuid, (VOID **)&Ex);
 		if (EFI_ERROR (Status) || Ex == NULL) {
 			continue;
 		}
-		/* A handle with the plain protocol as well is the console
-		 * splitter (or something the console already collects from). */
-		Status = gBS->HandleProtocol (Handles[Index], &gEfiSimpleTextInProtocolGuid,
-					      &Plain);
-		if (!EFI_ERROR (Status)) {
+		mKeyFound++;
+		/* Only the console itself is left out. An earlier version left
+		 * out every handle that also has the plain SimpleTextIn
+		 * protocol, taking it for the console splitter; but the
+		 * phone's button driver offers BOTH protocols on one handle
+		 * (read from ButtonsDxe.patched.efi: it refers to
+		 * gEfiSimpleTextInProtocolGuid as well as to
+		 * gEfiSimpleTextInputExProtocolGuid), so the menu found
+		 * "key drivers: 0" and no button did anything. The console
+		 * splitter is recognised by its handle instead. */
+		if (Handles[Index] == gST->ConsoleInHandle) {
+			mKeySkipped++;
 			continue;
 		}
-
 		Ex->Reset (Ex, FALSE);
+		/* A driver may refuse a key it has no button for. */
 		for (UINTN Candidate = 0; Candidate < BM_KEY_CANDIDATES; Candidate++) {
 			EFI_KEY_DATA *Data = &mKeyCandidates[Candidate];
 			VOID         *Notify = NULL;
@@ -736,8 +749,10 @@ bm_uefi_init_keys (
 			if (Data->Key.ScanCode == SCAN_NULL && Data->Key.UnicodeChar == 0) {
 				continue;
 			}
-			/* A driver may refuse a key it has no button for. */
-			Ex->RegisterKeyNotify (Ex, Data, bm_uefi_key_notify, &Notify);
+			if (!EFI_ERROR (Ex->RegisterKeyNotify (Ex, Data, bm_uefi_key_notify,
+							       &Notify))) {
+				mKeyRegistered++;
+			}
 		}
 		mKeyDevices[mKeyDeviceCount++] = Ex;
 	}
@@ -831,6 +846,25 @@ bm_uefi_key_devices (
   )
 {
 	return mKeyDeviceCount;
+}
+
+/* What the search for the drivers saw, for the log. */
+VOID
+bm_uefi_key_counts (
+  OUT UINTN  *Found,
+  OUT UINTN  *Skipped,
+  OUT UINTN  *Registered
+  )
+{
+	if (Found) {
+		*Found = mKeyFound;
+	}
+	if (Skipped) {
+		*Skipped = mKeySkipped;
+	}
+	if (Registered) {
+		*Registered = mKeyRegistered;
+	}
 }
 
 /* Describes the last key that arrived, for the status line. */

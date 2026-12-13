@@ -566,7 +566,15 @@ BootMgrAppEntryPoint (
 
 	/* The buttons, before the menu is shown. */
 	bm_uefi_init_keys ();
-	bm_app_mark ("key drivers: %d", (INTN)bm_uefi_key_devices ());
+	{
+		UINTN Found = 0, Skipped = 0, Registered = 0;
+
+		bm_uefi_key_counts (&Found, &Skipped, &Registered);
+		bm_app_mark ("key drivers: %d (%d handles with the extended keyboard "
+			     "protocol, %d of them the console, %d key notifications "
+			     "accepted)", (INTN)bm_uefi_key_devices (), (INTN)Found,
+			     (INTN)Skipped, (INTN)Registered);
+	}
 
 	/* The manager never returns to the firmware. If it did, BdsDxe would
 	 * find no boot option, print "No Operating System Found!", shut down

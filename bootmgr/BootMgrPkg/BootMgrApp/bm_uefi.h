@@ -67,6 +67,9 @@ VOID bm_uefi_init_keys(VOID);
 
 /* How many keyboard drivers bm_uefi_init_keys found. */
 UINTN bm_uefi_key_devices(VOID);
+/* Handles with the extended keyboard protocol, how many of them were the
+ * console's own, and how many key notifications the drivers accepted. */
+VOID bm_uefi_key_counts(UINTN *Found, UINTN *Skipped, UINTN *Registered);
 
 /* One poll for a key. Returns 1 when a key the menu knows arrived (in
  * `key`), 2 when some other key arrived, 0 when nothing arrived. */

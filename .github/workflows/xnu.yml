@@ -64,7 +64,15 @@ jobs:
         #           (actions/runner-images, images/macos/toolsets/toolset-14.json)
         # No Apple ID is used, so the XCODE_USERNAME / XCODE_PASSWORD
         # secrets are not needed and can be deleted from the repository.
+        #
+        # The file comes from the private release "xcode-15.4" of this
+        # repository (two parts, because a release file may be at most
+        # 2 GB; the user downloads it from Apple and
+        # uefi-selector/tools/xcode-to-release.ps1 uploads it). The
+        # Internet Archive copy is the fallback: it measured 0.1 to
+        # 0.6 MB/s on 2026-12-13, too slow for the job's two hours.
         env:
+          GH_TOKEN: ${{ github.token }}
           XCODE_154_URL: https://archive.org/download/xcode-15.4_202405/Xcode_15.4.xip
           XCODE_154_SHA256: 82d3d61804ff3f4c7c82085e91dc701037ddaa770e542848b2477e22f4e8aa7a
           XCODE_154_SHA1: 0e841786aaaff88feedf648f2b8b273616c39fdb
@@ -83,8 +91,16 @@ jobs:
           have=(/Applications/Xcode*15.4*.app)
           if [ "${#have[@]}" -eq 0 ]; then
             XIP="$RUNNER_TEMP/Xcode_15.4.xip"
-            echo "downloading the installer ($XCODE_154_URL)"
-            curl -fL --retry 5 --retry-delay 5 -o "$XIP" "$XCODE_154_URL"
+            rm -f "$RUNNER_TEMP"/Xcode_15.4.xip.part*
+            if gh release download xcode-15.4 -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP" \
+                 -p 'Xcode_15.4.xip.part*' 2>/dev/null; then
+              echo "installer: the private release of this repository"
+              cat "$RUNNER_TEMP"/Xcode_15.4.xip.part* > "$XIP"
+              rm -f "$RUNNER_TEMP"/Xcode_15.4.xip.part*
+            else
+              echo "no installer in the repository's release; taking the public copy ($XCODE_154_URL)"
+              curl -fL --retry 5 --retry-delay 5 -o "$XIP" "$XCODE_154_URL"
+            fi
             SIZE=$(stat -f %z "$XIP")
             echo "size $SIZE"
             if [ "$SIZE" != "$XCODE_154_SIZE" ]; then
