@@ -18,23 +18,33 @@ MEM_SIZE = 0x4d000000
 # and the kernel hangs right after "kdp_core zlib memory" — reproduced on QEMU
 # and independently on ios-fajita.
 PANIC_LOG_SIZE = 0x100000
-# --highmem (phone only): the whole upper DDR bank. The live FDT memory node is
-# <0x80000000 2G>, <0x1_00000000 0xfcc00000>; every fixed reserved-memory
-# carve-out is in the low bank and the dynamic pools are limited below 4G.
+# --highmem (phone only): the upper DDR bank. A52s 5G (a52sxq) live FDT:
+# memory = <0x80000000 936M>, <0x100000000 4G>, <0xC0000000 1G>, <0xBAE00000 30M>;
+# ALL 35 reserved-memory regions are below 4 GiB, so the upper bank is free.
+# We hand XNU 0xf0000000 (3.75 GiB) of it and leave the top 256 MiB to the
+# firmware: UEFI allocates downwards from the top of RAM (see
+# uefi-selector/bootmgr/BootMgrPkg/BootMgrApp/bm_uefi.c, bm_uefi_window_use),
+# and the kernel window has to be free to be claimed. The boot manager's log
+# prints how much of that headroom is actually in use.
 HIGH_PHYS_BASE = 0x100000000
-HIGH_MEM_SIZE = 0xfcc00000
+HIGH_MEM_SIZE = 0xf0000000
 # /arm-io children are relative to this; it must not be 0 (serial_init bails)
 SOC_BASE = 0x01000000
 
 GICD, GICD_SIZE = 0x17a00000, 0x10000
 GICR, GICR_SIZE = 0x17a60000, 0x100000
-FB, FB_SIZE = 0x9c000000, 0x1700000
+# A52s splash_region from the live DT: 0xE1000000, 0x02300000 (NOT sweet's
+# 0x9c000000/0x1700000 — that was the SM7150 board).
+FB, FB_SIZE = 0xe1000000, 0x2300000
 SWEET_ECID = 0x5357454554000001  # 'SWEET' + 1, synthetic
 FB_W, FB_H, FB_STRIDE = 1080, 2400, 1080 * 4
-# Internal UFS host (ufshc@1d84000 "ufs_mem"); QEMU virt has none
+# Internal UFS host (ufshc@1d84000 "ufs_mem", IRQ 297); QEMU virt has none
 UFS, UFS_SIZE = 0x01d84000, 0x3000
 TIMEBASE = 19200000
-VTIMER_INTID = 19
+# A52s /soc/timer uses the ARM-standard PPI numbering (virt = PPI 11 -> INTID 27,
+# confirmed by /proc/interrupts "GICv3 27 Level arch_timer"). NOT 19 — that is
+# the SM7150 Qualcomm quirk.
+VTIMER_INTID = 27
 # QEMU virt (-M virt,gic-version=3 -cpu cortex-a76): GICD/GICR and the generic timer's CNTFRQ
 QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE = 0x08000000, 0x080a0000, 62500000
 QEMU_VTIMER_INTID = 27

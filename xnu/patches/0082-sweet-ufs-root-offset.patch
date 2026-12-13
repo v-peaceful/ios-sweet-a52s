@@ -1,0 +1,53 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -10,6 +10,12 @@
+  * (rufsroot0), with 512-byte logical sectors over the device's 4 KiB blocks.
+  * Root on it with rd=ufsroot0.
+  *
++ * Boot-arg ufsoffset=<bytes> (a multiple of 4 KiB; 0x... is hexadecimal)
++ * starts the disk that many bytes into the partition. On the Galaxy A52s
++ * the first GiB of userdata carries the boot manager's volume, so the iOS
++ * volume begins at ufsoffset=0x40000000. The console log ring stays where
++ * it always was: the last blocks of the partition itself.
++ *
+  * All DMA goes through one physically contiguous allocation (descriptors and
+  * a 1 MiB bounce buffer); the host is not cache coherent, so caches are
+  * cleaned/invalidated around each command.
+@@ -599,6 +605,8 @@
+ 		return ENXIO;
+ 	}
+ 	PE_parse_boot_argn("ufsroot", want, sizeof(want));
++	uint64_t offset = 0;
++	PE_parse_boot_argn("ufsoffset", &offset, sizeof(offset));
+ 	uint32_t rw = 0;
+ 	PE_parse_boot_argn("ufsrw", &rw, sizeof(rw));
+ 	uint32_t cache = 0, wait = 0;
+@@ -632,6 +640,17 @@
+ 	if (!error) {
+ 		error = ufs_find_partition(want);
+ 	}
++	if (!error && offset) {
++		/* The root volume begins later in the partition (ufsoffset=). */
++		if ((offset & (UFS_BLOCK - 1)) || offset / UFS_BLOCK >= su.nblocks) {
++			printf("SWEET UFS: ufsoffset 0x%llx is not usable in \"%s\" (%llu blocks)\n",
++			    offset, want, su.nblocks);
++			error = EINVAL;
++		} else {
++			su.first_block += offset / UFS_BLOCK;
++			su.nblocks -= offset / UFS_BLOCK;
++		}
++	}
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ 	if (error) {
+ 		return error;
+@@ -651,8 +670,8 @@
+ 	/* Only now, with the partition bounds known, can writes be allowed. */
+ 	su.writable = (rw != 0);
+ 	su.ready = true;
+-	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+-	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
++	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx (+0x%llx bytes), %llu MiB, %s, DMA at 0x%llx\n",
++	    want, su.lun, su.first_block, offset, su.nblocks * UFS_BLOCK >> 20,
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
+ 	sweet_log_start();
+ 	sweet_sample_start();

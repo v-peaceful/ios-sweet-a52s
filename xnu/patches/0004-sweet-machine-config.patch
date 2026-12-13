@@ -218,7 +218,7 @@ new file mode 100644
 index 0000000..a044ad0
 --- /dev/null
 +++ b/pexpert/pexpert/arm64/SWEET.h
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,78 @@
 +/*
 + * Board config for the Redmi Note 10 Pro ("sweet", Qualcomm SM7150 /
 + * Snapdragon 732G): Kryo 470 = Cortex-A76 + Cortex-A55, ARMv8.2, no PAC.
@@ -256,11 +256,14 @@ index 0000000..a044ad0
 +#endif /* ! ASSEMBLER */
 +
 +/*
-+ * Qualcomm numbers the architected timer PPIs 1/2/3/0 (secure phys, phys,
-+ * virt, hyp) instead of the usual 13/14/11/10: the virtual timer XNU uses
-+ * (CNTV) is INTID 16 + 3 = 19.
++ * The virtual timer XNU uses (CNTV) is a PPI, INTID 16 + n. On the A52s
++ * (SM7325) /soc/timer lists the four timers 13/14/11/12, the ARM-standard
++ * numbering, so the virtual timer is PPI 11 = INTID 27 (confirmed by
++ * Linux's /proc/interrupts: "GICv3 27 Level arch_timer"). ios-sweet's
++ * Redmi Note 10 Pro (SM7150) uses 1/2/3/0 instead, i.e. 19 -- do not
++ * carry that quirk over. Patch 0017 lets the device tree override this.
 + */
-+#define SWEET_VTIMER_INTID        19
++#define SWEET_VTIMER_INTID        27
 +#define SWEET_IPI_SGI             1       // SGI used for cross-CPU signals
 +
 +#define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt

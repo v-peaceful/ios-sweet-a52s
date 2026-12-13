@@ -1,0 +1,59 @@
+## @file
+#  Boot manager application for the Galaxy A52s 5G.
+#
+#  Copyright (c) 2026, ios-sweet a52sxq port.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = BootMgrApp
+  FILE_GUID                      = 7C3F1A66-9E2D-4C58-B0A7-5D1E4F82C9B1
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = BootMgrAppEntryPoint
+
+[Sources]
+  BootMgrApp.c
+  bm_uefi.c
+  ../BootMgrEsp/BmEspLib.c
+  ../BootMgrLib/bm_config.c
+  ../BootMgrLib/bm_menu.c
+  ../BootMgrLib/bm_payload.c
+  ../BootMgrLib/bm_android.c
+  ../BootMgrLib/bm_fdt.c
+  ../BootMgrLib/bm_format.c
+  ../BootMgrLib/BmEnter.S
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  PrintLib
+  UefiBootServicesTableLib
+  UefiLib
+  UefiRuntimeServicesTableLib
+  UefiApplicationEntryPoint
+
+[Protocols]
+  gEfiBlockIoProtocolGuid                 ## CONSUMES
+  gEfiPartitionInfoProtocolGuid           ## CONSUMES
+  gEfiDevicePathProtocolGuid                 ## CONSUMES
+  gEfiGraphicsOutputProtocolGuid             ## CONSUMES
+  gEfiSimpleFileSystemProtocolGuid           ## CONSUMES
+  gEfiSimpleTextInProtocolGuid               ## CONSUMES   the plain console
+  gEfiSimpleTextInputExProtocolGuid          ## CONSUMES   the buttons
+
+[Guids]
+  gEfiFileInfoGuid                        ## CONSUMES
+
+[BuildOptions]
+  *_*_*_CC_FLAGS                  = -I$(WORKSPACE)/BootMgrPkg/BootMgrLib -I$(WORKSPACE)/BootMgrPkg/BootMgrLib/edk2compat
+  *_*_*_ASM_FLAGS                 = -I$(WORKSPACE)/BootMgrPkg/BootMgrLib

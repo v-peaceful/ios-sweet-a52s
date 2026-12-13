@@ -1,0 +1,47 @@
+## @file
+#  Start the boot manager when the system is ready.
+#
+#  Copyright (c) 2026, ios-sweet a52sxq port.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = BootMgrDxe
+  FILE_GUID                      = A1D4E97C-63B2-4E58-9C0F-2B7A8E4D5110
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = BootMgrDxeEntryPoint
+
+[Depex]
+  TRUE
+
+[Sources]
+  BootMgrDxe.c
+  ../BootMgrEsp/BmEspLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  PrintLib
+  DebugLib
+  DevicePathLib
+  UefiLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiFirmwareVolume2ProtocolGuid       ## CONSUMES
+  gEfiDevicePathProtocolGuid                 ## CONSUMES
+  gEfiSimpleFileSystemProtocolGuid           ## CONSUMES
+  gEfiBlockIoProtocolGuid                    ## CONSUMES
+  gEfiPartitionInfoProtocolGuid              ## CONSUMES
+
+[BuildOptions]
+  *_*_*_CC_FLAGS                  = -I$(WORKSPACE)/BootMgrPkg/BootMgrLib -I$(WORKSPACE)/BootMgrPkg/BootMgrLib/edk2compat

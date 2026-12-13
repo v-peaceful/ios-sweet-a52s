@@ -1,0 +1,45 @@
+## @file
+#  Boot manager: publish the FAT volume inside userdata to UEFI.
+#
+#  Copyright (c) 2026, ios-sweet a52sxq port.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = BootMgrEsp
+  FILE_GUID                      = 3E9A5C24-71B8-4D02-8F63-9A4C5E1D7B00
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = BootMgrEspEntryPoint
+
+[Depex]
+  TRUE
+
+[Sources]
+  BootMgrEsp.c
+  BmEspLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  PrintLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid                    ## CONSUMES
+  gEfiDevicePathProtocolGuid                 ## CONSUMES
+  gEfiPartitionInfoProtocolGuid              ## CONSUMES
+
+[BuildOptions]
+  *_*_*_CC_FLAGS                  = -I$(WORKSPACE)/BootMgrPkg/BootMgrLib -I$(WORKSPACE)/BootMgrPkg/BootMgrLib/edk2compat

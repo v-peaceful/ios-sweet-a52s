@@ -1,0 +1,78 @@
+#updater-script
+#
+# A52s 5G -- the ios-sweet boot manager.
+#
+# Flash this zip from TWRP and the phone comes up with a boot manager that can
+# start iOS or Android. Nothing is written to the phone until this script
+# runs, and every write is a partition image, so a failure leaves the previous
+# contents in place.
+#
+# What it does:
+#   1. writes the UEFI firmware (with the boot manager inside it) to the
+#      BOOT partition
+#   2. writes the boot manager's FAT volume into userdata: the SWEETESP
+#      header at ESP_HEADER_SEEK and the volume at ESP_SEEK
+#
+# The stock boot image is not in the BOOT partition any more afterwards, so
+# the boot manager keeps a copy on its volume and the "Android (stock)" entry
+# chain-loads it.
+
+ui_print(" ");
+ui_print("===========================================");
+ui_print(" A52s 5G - ios-sweet boot manager");
+ui_print("===========================================");
+ui_print(" ");
+
+# ---------------------------------------------------------------------------
+# 1. the UEFI firmware to the BOOT partition
+# ---------------------------------------------------------------------------
+ui_print("- Writing the UEFI firmware to boot ...");
+package_extract_file("boot.img", "/tmp/a52s-boot.img");
+if (write_raw_image("/tmp/a52s-boot.img", "boot") != true);
+    ui_print("!");
+    ui_print("ERROR: the boot partition could not be written.");
+    ui_print("The firmware image may be larger than the partition.");
+    abort("boot.img failed");
+endif;
+delete("/tmp/a52s-boot.img");
+ui_print("- Firmware written.");
+
+# ---------------------------------------------------------------------------
+# 2. the boot manager's volume into userdata
+# ---------------------------------------------------------------------------
+ui_print("- Writing the boot manager volume ...");
+
+# The volume must not be written while userdata is mounted, or the
+# filesystem underneath it is corrupted. Unmount it first.
+umount("/data");
+umount("/sdcard");
+
+package_extract_file("esp-header.bin", "/tmp/a52s-esp-header.bin");
+package_extract_file("esp.img", "/tmp/a52s-esp.img");
+
+run_program("dd", "if=/tmp/a52s-esp-header.bin", "of=/dev/block/by-name/userdata",
+             "bs=4096", "seek=ESP_HEADER_SEEK", "conv=notrunc,fsync");
+run_program("dd", "if=/tmp/a52s-esp.img", "of=/dev/block/by-name/userdata",
+             "bs=4096", "seek=ESP_SEEK", "conv=notrunc,fsync");
+
+delete("/tmp/a52s-esp-header.bin");
+delete("/tmp/a52s-esp.img");
+
+ui_print("- Volume written.");
+
+# ---------------------------------------------------------------------------
+# 3. what is left to do
+# ---------------------------------------------------------------------------
+ui_print(" ");
+ui_print("The phone will now boot the boot manager.");
+ui_print(" ");
+ui_print("To add or change an operating system, put its file on the");
+ui_print("volume and rebuild it on the PC; the entry files live in");
+ui_print("bootmgr/entries/.");
+ui_print(" ");
+ui_print("Checking the volume from a PC:");
+ui_print("  python plan/tools/a52s.py verify-esp");
+ui_print(" ");
+
+# Done. Reboot from the TWRP menu (Reboot -> System) so the bootloader tries
+# the new BOOT partition.

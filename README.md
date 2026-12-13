@@ -1,5 +1,11 @@
 # ios-sweet
 
+> **This branch (`a52sxq`) is the port to the Samsung Galaxy A52s 5G** (Snapdragon
+> 778G). It boots through a UEFI firmware and a boot manager instead of
+> `fastboot boot`, and it changes a few hardware values. See
+> [docs/A52SXQ.md](docs/A52SXQ.md) for what is different, how it boots and how
+> to build it. The text below describes the parent project.
+
 **Apple's iOS 16 running on a Redmi Note 10 Pro.**
 
 This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generation) to the Xiaomi Redmi Note 10 Pro (`sweet`, Qualcomm SM7150 / Snapdragon 732G). On top of it runs the **unmodified iOS 16.7.16 (20H392) userland of the iPhone X**: launchd, the system daemons, backboardd, SpringBoard and the stock apps.

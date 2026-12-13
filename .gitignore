@@ -8,3 +8,12 @@ shim/out/
 xnu/out/
 xnu/out-*/
 __pycache__/
+
+# the A52s port: build output and images never belong in git
+bootmgr/build/
+build/
+*.img
+*.img.header
+*.payload
+*.adt
+*.dtb
