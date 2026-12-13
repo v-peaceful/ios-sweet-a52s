@@ -45,25 +45,77 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Xcode 15.4
-        # Apple only hands out Xcode to a signed-in developer. The two
-        # secrets are an Apple ID and an app-specific password for it
-        # (account.apple.com: Sign-In and Security > App-Specific
-        # Passwords); a free developer registration is enough.
+        # Xcode 15.4 is not on the macos-15 image (removed 2025-05-29) and
+        # Apple only hands it to a signed-in developer. The sign-in cannot
+        # be done by a job: it takes the Apple ID password plus a
+        # two-factor step, and an app-specific password is not accepted
+        # (https://github.com/XcodesOrg/xcodes/issues/311 and the Tuist
+        # project's notes on the same limit). The run of 2026-12-13 that
+        # tried it stopped before asking Apple anything.
+        #
+        # Instead the installer file is taken from a public copy on the
+        # Internet Archive and proved to be Apple's own file before it is
+        # used: its size, its SHA-1 and its SHA-256 must equal the values
+        # recorded by other parties, and xcodes then checks Apple's code
+        # signature inside the expanded bundle.
+        #   size    3427679872  (the release history at theapplewiki.com)
+        #   sha1    0e841786aaaff88feedf648f2b8b273616c39fdb (same page)
+        #   sha256  82d3d61804ff3f4c7c82085e91dc701037ddaa770e542848b2477e22f4e8aa7a
+        #           (actions/runner-images, images/macos/toolsets/toolset-14.json)
+        # No Apple ID is used, so the XCODE_USERNAME / XCODE_PASSWORD
+        # secrets are not needed and can be deleted from the repository.
         env:
-          XCODE_USERNAME: ${{ secrets.XCODE_USERNAME }}
-          XCODE_PASSWORD: ${{ secrets.XCODE_PASSWORD }}
+          XCODE_154_URL: https://archive.org/download/xcode-15.4_202405/Xcode_15.4.xip
+          XCODE_154_SHA256: 82d3d61804ff3f4c7c82085e91dc701037ddaa770e542848b2477e22f4e8aa7a
+          XCODE_154_SHA1: 0e841786aaaff88feedf648f2b8b273616c39fdb
+          XCODE_154_SIZE: "3427679872"
         run: |
           # macos-14 still shipped Xcode 15.x: its iig matches the xnu-8796
           # IORPC ABI (Xcode 16's iig emits IORPC.kernelContent, which this
           # xnu lacks). Same toolchain as before, on the current image.
-          if [ -z "$XCODE_USERNAME" ] || [ -z "$XCODE_PASSWORD" ]; then
-            echo "::error::XCODE_USERNAME / XCODE_PASSWORD are not set in this repository's secrets"
-            exit 1
+          shopt -s nullglob
+          echo "xcodes $(xcodes version)"
+          df -h / | tail -1
+          if ! ls -d /Applications/Xcode*15.4*.app >/dev/null 2>&1; then
+            XIP="$RUNNER_TEMP/Xcode_15.4.xip"
+            echo "downloading the installer ($XCODE_154_URL)"
+            curl -fL --retry 5 --retry-delay 5 -o "$XIP" "$XCODE_154_URL"
+            SIZE=$(stat -f %z "$XIP")
+            echo "size $SIZE"
+            if [ "$SIZE" != "$XCODE_154_SIZE" ]; then
+              echo "::error::the installer file is $SIZE bytes, not $XCODE_154_SIZE: it is not used"
+              exit 1
+            fi
+            echo "$XCODE_154_SHA1 $XIP" | shasum -a 1 -c -
+            echo "$XCODE_154_SHA256 $XIP" | shasum -a 256 -c -
+            # stdin is closed, so nothing can wait for an answer.
+            # --no-superuser keeps xcodes from asking for the macOS
+            # password and from the first-launch steps (the simulator
+            # download is not needed to compile a kernel).
+            FLAGS=(--experimental-unxip)
+            HELP=$(xcodes install --help 2>&1 || true)
+            case "$HELP" in *--no-color*) FLAGS+=(--no-color) ;; esac
+            case "$HELP" in *--no-superuser*) FLAGS+=(--no-superuser) ;; esac
+            echo "xcodes install 15.4 --path Xcode_15.4.xip ${FLAGS[*]}"
+            xcodes install 15.4 --path "$XIP" "${FLAGS[@]}" < /dev/null
+            if ! ls -d /Applications/Xcode*15.4*.app >/dev/null 2>&1; then
+              echo "xcodes did not install it; expanding the archive directly"
+              (cd "$RUNNER_TEMP" && xip -x "$XIP")
+              sudo mv "$RUNNER_TEMP/Xcode.app" /Applications/Xcode-15.4.app
+            fi
+            rm -f "$XIP"
           fi
-          if ! ls -d /Applications/Xcode_15*.app >/dev/null 2>&1; then
-            xcodes install 15.4 --experimental-unxip --no-color
-          fi
-          ls -d /Applications/Xcode_*.app
+          ls -d /Applications/Xcode*.app
+          APP=$(ls -d /Applications/Xcode*15.4*.app | head -1)
+          echo "using $APP"
+          echo "XCODE_15_4=$APP" >> "$GITHUB_ENV"
+          echo "signature identity:"
+          codesign -dv "$APP" 2>&1 | grep -E "^(Authority|TeamIdentifier|Identifier)=" || true
+          codesign --verify --deep --strict "$APP" && echo "codesign: the bundle is intact and signed by the identity above"
+          spctl --assess --type execute --verbose=2 "$APP" || echo "spctl did not approve the bundle (the codesign check above is what counts)"
+          sudo DEVELOPER_DIR="$APP/Contents/Developer" xcodebuild -license accept
+          DEVELOPER_DIR="$APP/Contents/Developer" xcodebuild -version
+          df -h / | tail -1
 
       - name: Fetch build script
         run: |
@@ -86,7 +138,9 @@ jobs:
           sudo chmod +x /usr/local/bin/xcodes
           sw_vers
           ls -d /Applications/Xcode*.app
-          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          # the Xcode 15.4 the step above installed (XCODE_15_4), not the
+          # image's own 16.x
+          XC="$XCODE_15_4"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
           xcodebuild -version
@@ -106,12 +160,21 @@ jobs:
           # source: enough to re-run any single compile command from the log locally.
           SDK=$(xcrun --sdk macosx --show-sdk-path)
           mkdir -p sdk-kernel-platform
-          cp -R "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform" sdk-kernel-platform/ || true
-          tar czf buildtree.tgz \
-            --exclude='*.o' --exclude='*.cpo' --exclude='*.a' --exclude='*.dSYM' --exclude='*.unstripped' \
-            --exclude='kernel.development.*' --exclude='.git' \
-            -C dxb build/xnu.obj fakeroot/usr/local/include xnu \
-            -C .. sdk-kernel-platform
+          # The PrivateHeaders folder is not at the same place in every SDK
+          # (the 16.4 SDK has none where Xcode 15 put it).
+          PLATFORM=$(find "$SDK/System/Library/Frameworks/Kernel.framework" -type d -name platform -path '*PrivateHeaders*' 2>/dev/null | head -1)
+          if [ -n "$PLATFORM" ]; then cp -R "$PLATFORM" sdk-kernel-platform/; else echo "no Kernel.framework PrivateHeaders/platform in $SDK"; fi
+          # The build only exists when the kernel compiled; a failed build
+          # still leaves the patched source, which is worth packaging.
+          if [ -d dxb/build/xnu.obj ]; then
+            tar czf buildtree.tgz \
+              --exclude='*.o' --exclude='*.cpo' --exclude='*.a' --exclude='*.dSYM' --exclude='*.unstripped' \
+              --exclude='kernel.development.*' --exclude='.git' \
+              -C dxb build/xnu.obj fakeroot/usr/local/include xnu \
+              -C .. sdk-kernel-platform
+          else
+            tar czf buildtree.tgz --exclude='.git' -C dxb xnu
+          fi
           ls -la buildtree.tgz
 
       - uses: actions/upload-artifact@v4
@@ -125,6 +188,10 @@ jobs:
         if: always()
         run: |
           mkdir -p out/kdk-libs
+          # bash leaves the pattern alone when nothing matches it: without
+          # this check the loop ran once for a file named "lib*.a" and
+          # the artifact upload then refused the "*" in the name.
+          shopt -s nullglob
           for lib in /Library/Developer/KDKs/*/System/Library/KernelSupport/lib*.a; do
             b=$(basename "$lib" .a)
             ar t "$lib" > "out/kdk-libs/$b.members.txt" 2>&1 || true
