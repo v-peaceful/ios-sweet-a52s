@@ -76,7 +76,12 @@ jobs:
           shopt -s nullglob
           echo "xcodes $(xcodes version)"
           df -h / | tail -1
-          if ! ls -d /Applications/Xcode*15.4*.app >/dev/null 2>&1; then
+          # Count the matches: with nullglob a pattern that matches nothing
+          # expands to no argument at all, and "ls -d" then lists the current
+          # folder and succeeds (that is what skipped the download in run
+          # 49123819890).
+          have=(/Applications/Xcode*15.4*.app)
+          if [ "${#have[@]}" -eq 0 ]; then
             XIP="$RUNNER_TEMP/Xcode_15.4.xip"
             echo "downloading the installer ($XCODE_154_URL)"
             curl -fL --retry 5 --retry-delay 5 -o "$XIP" "$XCODE_154_URL"
@@ -98,15 +103,35 @@ jobs:
             case "$HELP" in *--no-superuser*) FLAGS+=(--no-superuser) ;; esac
             echo "xcodes install 15.4 --path Xcode_15.4.xip ${FLAGS[*]}"
             xcodes install 15.4 --path "$XIP" "${FLAGS[@]}" < /dev/null
-            if ! ls -d /Applications/Xcode*15.4*.app >/dev/null 2>&1; then
+            find154() {
+              # the installed bundle, by name or, failing that, by the
+              # version written inside it (Xcode.app itself is the image's
+              # link to Xcode 16.4 and is skipped)
+              have=(/Applications/Xcode*15.4*.app)
+              if [ "${#have[@]}" -gt 0 ]; then return; fi
+              have=()
+              for c in /Applications/Xcode*.app; do
+                [ -L "$c" ] && continue
+                v=$(defaults read "$c/Contents/version.plist" CFBundleShortVersionString 2>/dev/null) || continue
+                if [ "$v" = "15.4" ]; then have=("$c"); return; fi
+              done
+            }
+            find154
+            if [ "${#have[@]}" -eq 0 ]; then
               echo "xcodes did not install it; expanding the archive directly"
               (cd "$RUNNER_TEMP" && xip -x "$XIP")
               sudo mv "$RUNNER_TEMP/Xcode.app" /Applications/Xcode-15.4.app
+              find154
             fi
             rm -f "$XIP"
           fi
           ls -d /Applications/Xcode*.app
-          APP=$(ls -d /Applications/Xcode*15.4*.app | head -1)
+          find154
+          if [ "${#have[@]}" -eq 0 ]; then
+            echo "::error::no Xcode 15.4 was installed"
+            exit 1
+          fi
+          APP="${have[0]}"
           echo "using $APP"
           echo "XCODE_15_4=$APP" >> "$GITHUB_ENV"
           echo "signature identity:"
