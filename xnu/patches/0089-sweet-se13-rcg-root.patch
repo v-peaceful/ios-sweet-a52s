@@ -1,0 +1,48 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -156,6 +156,12 @@
+ }
+ 
+ static bool
++touch_rcg_running(void)
++{
++	return (touch_rd(st.gcc, GCC_S5_CMD_RCGR) & 0x80000000u) == 0;
++}
++
++static bool
+ touch_ahb_running(uint32_t v)
+ {
+ 	/* gcc-yupik sets hwcg_reg/hwcg_bit 1 for both wrapper AHB branches. */
+@@ -194,7 +200,8 @@
+ 	}
+ 	bool ok = false;
+ 	for (unsigned i = 0; i < 200; ++i) {
+-		if (touch_ahb_running(touch_rd(st.gcc, GCC_WRAP1_M_AHB)) &&
++		if (touch_rcg_running() &&
++		    touch_ahb_running(touch_rd(st.gcc, GCC_WRAP1_M_AHB)) &&
+ 		    touch_ahb_running(touch_rd(st.gcc, GCC_WRAP1_S_AHB)) &&
+ 		    touch_clk_running(touch_rd(st.gcc, GCC_WRAP1_S5))) {
+ 			ok = true;
+@@ -229,7 +236,8 @@
+ 		    upd ? 1 : 0, touch_rd(st.gcc, GCC_S5_CMD_RCGR),
+ 		    touch_rd(st.gcc, GCC_S5_CFG_RCGR));
+ 		for (unsigned i = 0; i < 200; ++i) {
+-			if (touch_ahb_running(touch_rd(st.gcc, GCC_WRAP1_M_AHB)) &&
++			if (touch_rcg_running() &&
++			    touch_ahb_running(touch_rd(st.gcc, GCC_WRAP1_M_AHB)) &&
+ 			    touch_ahb_running(touch_rd(st.gcc, GCC_WRAP1_S_AHB)) &&
+ 			    touch_clk_running(touch_rd(st.gcc, GCC_WRAP1_S5))) {
+ 				ok = true;
+@@ -238,9 +246,10 @@
+ 			delay(1);
+ 		}
+ 	}
+-	printf("SWEET TOUCH: gcc final vote=%#x m_ahb=%#x s_ahb=%#x s5=%#x ok=%d\n",
++	printf("SWEET TOUCH: gcc final vote=%#x m_ahb=%#x s_ahb=%#x s5=%#x rcg=%#x/%#x ok=%d\n",
+ 	    touch_rd(st.gcc, GCC_WRAP1_VOTE), touch_rd(st.gcc, GCC_WRAP1_M_AHB),
+ 	    touch_rd(st.gcc, GCC_WRAP1_S_AHB), touch_rd(st.gcc, GCC_WRAP1_S5),
++	    touch_rd(st.gcc, GCC_S5_CMD_RCGR), touch_rd(st.gcc, GCC_S5_CFG_RCGR),
+ 	    ok ? 1 : 0);
+ 	if (!ok) {
+ 		printf("SWEET TOUCH: SE13 clocks not running; stopping before SE13 access\n");
