@@ -1,0 +1,51 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -472,17 +472,23 @@
+ {
+ 	uint32_t fw = touch_rd(st.se, SE_FW);
+ 	uint32_t tx = touch_rd(st.se, SE_HW_TX), rx = touch_rd(st.se, SE_HW_RX);
+-	printf("SWEET TOUCH: se7 fw=%#x proto=%u status=%#x tx=%#x rx=%#x ios=%#x\n",
++	uint32_t cfg64 = touch_rd(st.se, 0x64);
++	printf("SWEET TOUCH: se13 fw=%#x proto=%u status=%#x tx=%#x rx=%#x ios=%#x cfg64=%#x\n",
+ 	    fw, (fw >> 8) & 0xffu, touch_rd(st.se, SE_STATUS), tx, rx,
+-	    touch_rd(st.se, 0x908));
+-	if (((fw >> 8) & 0xffu) != 3u || (touch_rd(st.se, 0x64) & 1u) ||
++	    touch_rd(st.se, 0x908), cfg64);
++	/*
++	 * 0x64 bit 0 is SET on SM7325 and CLEAR on the SM7150 this test was
++	 * written for (2026-12-14: it rejected the A52s' perfectly good
++	 * sequencer — proto 3, 32-byte FIFOs, idle). It is reported, not judged.
++	 */
++	if (((fw >> 8) & 0xffu) != 3u ||
+ 	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
+ 	    ((tx >> 16) & 0x3fu) < 2u || ((rx >> 16) & 0x3fu) < 2u) {
+-		printf("SWEET TOUCH: need ABL-loaded I2C firmware and 32-bit FIFOs; probes skipped\n");
++		printf("SWEET TOUCH: SE13 is not an ABL-loaded 32-byte-FIFO I2C sequencer; stopping\n");
+ 		return false;
+ 	}
+ 	if (touch_rd(st.se, SE_STATUS) & 0x1001u) {
+-		printf("SWEET TOUCH: SE7 already busy; probes skipped\n");
++		printf("SWEET TOUCH: SE13 already busy; probes skipped\n");
+ 		return false;
+ 	}
+ 	touch_wr(st.se, 0xe18, 0); /* no GSI events */
+@@ -571,7 +577,9 @@
+ 
+ 	printf("SWEET TOUCH: pm8350c ldo7 3.0 V -> %d\n", pe);
+ 	touch_wait(20);
++	st.probing = true;    /* report the transfer in detail */
+ 	int err = touch_stm_read(STM_READ_INFO, info, sizeof(info));
++	st.probing = false;
+ 	printf("SWEET TOUCH: STM READ_INFO err=%d irq=%#x seen=%#x\n",
+ 	    err, st.irq_last, st.irq_status);
+ 	if (err) {
+@@ -667,7 +675,7 @@
+ 	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
+ 	printf("SWEET TOUCH: starting in %u s\n", delay_s);
+ 	touch_wait(delay_s * 1000u);
+-	printf("SWEET TOUCH: mapping GCC/TLMM/SE7\n");
++	printf("SWEET TOUCH: mapping GCC/TLMM/SE13\n");
+ 	st.gcc = ml_io_map(TOUCH_GCC_PA, 0x60000);
+ 	st.gpio = ml_io_map(TOUCH_NORTH_PA, 0x5b000);
+ 	st.se = ml_io_map(TOUCH_SE_PA, 0x4000);
