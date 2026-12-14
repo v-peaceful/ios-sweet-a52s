@@ -207,9 +207,9 @@ diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
 +	 * only the STM path runs; the legacy path below pokes Redmi GPIO numbers
 +	 * and is reachable only on request.
 +	 */
-+	uint32_t legacy = 0;
-+	PE_parse_boot_argn("sweetlegacytouch", &legacy, sizeof(legacy));
-+	if (!legacy) {
++	uint32_t legacy_path = 0;
++	PE_parse_boot_argn("sweetlegacytouch", &legacy_path, sizeof(legacy_path));
++	if (!legacy_path) {
 +		if (touch_stm_probe()) {
 +			touch_stm_run();
 +		} else {
