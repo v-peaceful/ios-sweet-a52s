@@ -1,0 +1,466 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -111,6 +111,7 @@
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/sweet_gpu.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -59,6 +59,7 @@
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
++extern void sweet_gpu_probe(void);
+ extern void sweet_mark(const char *);
+ 
+ #define REG_CAP         0x00
+@@ -698,6 +699,7 @@
+ 	sweet_keys_init();
+ 	sweet_touch_init();
+ 	sweet_usb_probe();
++	sweet_gpu_probe();
+ 	sweet_mark("sweet_ufs_init done");
+ 	return 0;
+ }
+--- /dev/null
++++ b/bsd/dev/sweet_gpu.c
+@@ -0,0 +1,435 @@
++/*
++ * SWEET GPU probe: does the Adreno 642L answer?
++ *
++ * Nothing here runs unless the boot argument sweetgpu=<n> is present, and n
++ * says how far the probe goes. Each level adds one class of access, so that
++ * one boot tests one thing and a hang can be attributed to one step:
++ *
++ *   1  read the GPU-related GCC registers (no writes, no GPU access at all)
++ *   2  ... and set the vote that gates the GPUCC register block
++ *   3  ... and read the GPUCC block (CX power domain state, branch clocks)
++ *   4  ... and power the GPU CX island and enable the clocks the GMU needs
++ *   5  ... and read the GMU's always-on counter and its status registers
++ *
++ * The GPU core (GX) is never touched. On this chip it is powered by the GMU
++ * firmware, which needs the firmware file, the SMMU and the HFI; that is
++ * later work and none of it is here. The only writes are to the clock
++ * controllers (GCC and GPUCC) and to the CX power domain's control
++ * register; nothing is written to the GPU core block (0x3d00000) or to the
++ * GMU's own registers, and no interrupt is enabled.
++ *
++ * Where every number comes from
++ * -----------------------------
++ * Addresses, sizes and clock ids: this phone's own device tree
++ *   (backup/a52s-backup/a52s.dtb): /soc/qcom,kgsl-3d0@3d00000,
++ *   /soc/qcom,gmu@3d69000, /soc/clock-controller@3d90000,
++ *   /soc/clock-controller@100000, /soc/qcom,gdsc@3d9106c.
++ * Register offsets: Samsung's own a52sxq kernel source (Linux 5.4.254),
++ *   drivers/clk/qcom/gcc-yupik.c (compatible "qcom,yupik-gcc", the same
++ *   string this phone's device tree uses), drivers/clk/qcom/gpucc-yupik.c
++ *   ("qcom,yupik-gpucc"), drivers/clk/qcom/gdsc-regulator.c ("qcom,gdsc"),
++ *   and drivers/gpu/msm/a6xx_reg.h + adreno_a6xx_gmu.c (KGSL).
++ *
++ * One register is not named in that source: GCC + 0x71004. gcc-yupik.c's
++ * probe keeps seven "AHB/XO" clocks always on with seven bit-0 writes
++ * (0x26004, 0x26028, 0x27004, 0x2701c, 0x28004, 0x28014, 0x71004) and its
++ * comment lists them in the same order: camera AHB and XO, display AHB and
++ * XO, video AHB and XO, GPU cfg-AHB. 0x71004 is the GPU one by that order,
++ * and it sits next to the GPU's other GCC registers (0x7100c, 0x71018).
++ * That is an inference, not a quoted name, and it is the reason level 2 is a
++ * step of its own.
++ *
++ * What this probe does NOT do, and why
++ * ------------------------------------
++ * - It does not set the GMU clock rate. KGSL asks for 200 MHz on gmu_clk and
++ *   150 MHz on hub_clk; the probe leaves the clock source (gpu_cc_gmu_clk_src,
++ *   RCG at GPUCC + 0x1120) exactly as the bootloader left it and only opens
++ *   the branch gates.
++ * - It does not vote any power rail. The GPU's CX power domain hangs off the
++ *   SoC CX rail, which is on because the CPU runs from it; the GX rail is
++ *   voted by the GMU itself (A6XX_GMU_GX_VOTE_IDX), not by the kernel.
++ * - It does not enable apb_pclk. KGSL only enables that clock when QDSS
++ *   tracing is built in.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void sweet_gpu_probe(void);
++
++/* ---- physical addresses (this phone's device tree) -------------------- */
++#define GPU_GCC_PA		0x00100000u	/* /soc/clock-controller@100000 */
++#define GPU_GCC_SIZE		0x001f0000u	/* its reg size */
++#define GPU_GPUCC_PA		0x03d90000u	/* /soc/clock-controller@3d90000 */
++#define GPU_GPUCC_SIZE		0x00009000u	/* its reg size */
++#define GPU_GMU_PA		0x03d6a000u	/* /soc/qcom,gmu@3d69000, "kgsl_gmu_reg" */
++#define GPU_GMU_SIZE		0x00034000u	/* its reg size */
++
++/* ---- GCC (gcc-yupik.c) ------------------------------------------------ */
++#define GCC_GPU_CFG_AHB_VOTE	0x71004u	/* inferred; see the header */
++#define GCC_GPU_MEMNOC_GFX	0x7100cu	/* gcc_gpu_memnoc_gfx_clk, DT id 35 */
++#define GCC_GPU_SNOC_DVM_GFX	0x71018u	/* gcc_gpu_snoc_dvm_gfx_clk, DT id 36 */
++#define GCC_DDRSS_GPU_AXI	0x71154u	/* gcc_ddrss_gpu_axi_clk, DT id 18 */
++#define GCC_GPU_IREF_EN		0x8c014u	/* gcc_gpu_iref_en, DT id 34 */
++#define GCC_GPU_GPLL0_VOTE	0x52000u	/* bit 15: src (id 32), bit 16: div (id 33) */
++
++/* ---- GPUCC (gpucc-yupik.c) -------------------------------------------- */
++#define GPUCC_CX_GDSCR		0x0106cu	/* DT qcom,gdsc@3d9106c "gpu_cx_gdsc" */
++#define GPUCC_CX_HW_CTRL	0x01540u	/* DT hw-ctrl-addr, syscon@3d91540 */
++#define GPUCC_AHB_CLK		0x01078u	/* gpu_cc_ahb_clk, DT id 2 */
++#define GPUCC_CX_GMU_CLK	0x01098u	/* gpu_cc_cx_gmu_clk, DT id 5 */
++#define GPUCC_CXO_CLK		0x0109cu	/* gpu_cc_cxo_clk, DT id 8 */
++#define GPUCC_HLOS1_VOTE_SMMU	0x05000u	/* gpu_cc_hlos1_vote_gpu_smmu_clk, DT id 11 */
++#define GPUCC_HUB_AON_CLK	0x01178u	/* gpu_cc_hub_aon_clk, DT id 13 */
++#define GPUCC_HUB_CX_INT_CLK	0x01204u	/* gpu_cc_hub_cx_int_clk, DT id 15 */
++#define GPUCC_CB_CLK		0x01170u	/* forced always-on by gpu_cc_yupik_probe */
++#define GPUCC_GMU_CLK_SRC	0x01120u	/* gpu_cc_gmu_clk_src, cmd_rcgr */
++
++/*
++ * ---- GMU (a6xx_reg.h) -------------------------------------------------
++ * KGSL numbers these registers in 32-bit words from the GPU core base
++ * (0x3d00000). The GMU block starts 0x6a000 bytes above that base, so the
++ * offset inside the block is (word << 2) - 0x6a000.
++ */
++#define GMU_AO_COUNTER_L	0x14220u	/* A6XX_GMU_CX_GMU_ALWAYS_ON_COUNTER_L 0x1F888 */
++#define GMU_AO_COUNTER_H	0x14224u	/* A6XX_GMU_CX_GMU_ALWAYS_ON_COUNTER_H 0x1F889 */
++#define GMU_CM3_SYSRESET	0x14000u	/* A6XX_GMU_CM3_SYSRESET 0x1F800 */
++#define GMU_CM3_FW_INIT_RESULT	0x14070u	/* A6XX_GMU_CM3_FW_INIT_RESULT 0x1F81C */
++#define GMU_SPTPRAC_PWR_CLK	0x14340u	/* A6XX_GMU_SPTPRAC_PWR_CLK_STATUS 0x1F8D0 */
++#define GMU_RPMH_CTRL		0x143a0u	/* A6XX_GMU_RPMH_CTRL 0x1F8E8 */
++
++/* ---- bits ------------------------------------------------------------- */
++/* GDSCR, gdsc-regulator.c */
++#define GDSCR_PWR_ON		(1u << 31)
++#define GDSCR_RETAIN_FF		(1u << 11)
++#define GDSCR_SW_OVERRIDE	(1u << 2)
++#define GDSCR_HW_CONTROL	(1u << 1)
++#define GDSCR_SW_COLLAPSE	(1u << 0)
++
++/* branch clocks, clk_branch2 */
++#define CBCR_ENABLE		(1u << 0)
++#define CBCR_HALT		(1u << 31)
++
++/* A6XX_GMU_SPTPRAC_PWR_CLK_STATUS, adreno_a6xx_gmu.c */
++#define SPTPRAC_POWER_OFF	(1u << 2)
++#define SP_CLK_OFF		(1u << 4)
++#define GX_GDSC_POWER_OFF	(1u << 6)
++#define GX_CLK_OFF		(1u << 7)
++
++/* The chip id the device tree gives KGSL; no register on this chip is read
++ * for it (adreno_get_chipid() reads the "qcom,chipid" property). */
++#define GPU_CHIPID_DT		0x06030500u
++
++static uint32_t
++gpu_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++gpu_wr(vm_offset_t base, uint32_t off, uint32_t value)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = value;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static void
++gpu_print_cbcr(const char *block, const char *name, uint32_t off, uint32_t v)
++{
++	printf("SWEET GPU: %s %-18s +0x%05x = 0x%08x (enable=%u halt=%u)\n",
++	    block, name, off, v, (v & CBCR_ENABLE) ? 1u : 0u,
++	    (v & CBCR_HALT) ? 1u : 0u);
++}
++
++/* Level 1: GCC only. No write, nothing in the GPU's own address space. */
++static void
++gpu_probe_gcc(void)
++{
++	static const struct {
++		const char *name;
++		uint32_t    off;
++	} regs[] = {
++		{ "gpu_cfg_ahb_vote", GCC_GPU_CFG_AHB_VOTE },
++		{ "gpu_memnoc_gfx",   GCC_GPU_MEMNOC_GFX },
++		{ "gpu_snoc_dvm_gfx", GCC_GPU_SNOC_DVM_GFX },
++		{ "ddrss_gpu_axi",    GCC_DDRSS_GPU_AXI },
++		{ "gpu_iref_en",      GCC_GPU_IREF_EN },
++	};
++	vm_offset_t gcc = ml_io_map(GPU_GCC_PA, GPU_GCC_SIZE);
++
++	if (gcc == 0) {
++		printf("SWEET GPU: GCC map failed\n");
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
++		gpu_print_cbcr("gcc", regs[i].name, regs[i].off,
++		    gpu_rd(gcc, regs[i].off));
++	}
++	uint32_t v = gpu_rd(gcc, GCC_GPU_GPLL0_VOTE);
++	printf("SWEET GPU: gcc gpll0_vote        +0x%05x = 0x%08x (src=%u div=%u)\n",
++	    GCC_GPU_GPLL0_VOTE, v, (v >> 15) & 1u, (v >> 16) & 1u);
++}
++
++/* Level 2: open the gate in front of the GPUCC register block. */
++static bool
++gpu_enable_cfg_ahb(void)
++{
++	vm_offset_t gcc = ml_io_map(GPU_GCC_PA, GPU_GCC_SIZE);
++	uint32_t v, rb;
++
++	if (gcc == 0) {
++		printf("SWEET GPU: GCC map failed\n");
++		return false;
++	}
++	v = gpu_rd(gcc, GCC_GPU_CFG_AHB_VOTE);
++	if (v & CBCR_ENABLE) {
++		printf("SWEET GPU: gpu cfg-ahb vote already set (0x%08x)\n", v);
++		return true;
++	}
++	gpu_wr(gcc, GCC_GPU_CFG_AHB_VOTE, v | CBCR_ENABLE);
++	rb = gpu_rd(gcc, GCC_GPU_CFG_AHB_VOTE);
++	printf("SWEET GPU: gpu cfg-ahb vote 0x%08x -> 0x%08x\n", v, rb);
++	return (rb & CBCR_ENABLE) != 0;
++}
++
++/* Level 3: read the GPUCC block. Nothing is written here. */
++static void
++gpu_probe_gpucc(void)
++{
++	static const struct {
++		const char *name;
++		uint32_t    off;
++	} cbcr[] = {
++		{ "ahb",              GPUCC_AHB_CLK },
++		{ "cx_gmu",           GPUCC_CX_GMU_CLK },
++		{ "cxo",              GPUCC_CXO_CLK },
++		{ "hlos1_vote_smmu",  GPUCC_HLOS1_VOTE_SMMU },
++		{ "hub_aon",          GPUCC_HUB_AON_CLK },
++		{ "hub_cx_int",       GPUCC_HUB_CX_INT_CLK },
++		{ "cb",               GPUCC_CB_CLK },
++	};
++	vm_offset_t cc = ml_io_map(GPU_GPUCC_PA, GPU_GPUCC_SIZE);
++	uint32_t v;
++
++	if (cc == 0) {
++		printf("SWEET GPU: GPUCC map failed\n");
++		return;
++	}
++	v = gpu_rd(cc, GPUCC_CX_GDSCR);
++	printf("SWEET GPU: gpucc cx_gdscr        +0x%05x = 0x%08x (pwr_on=%u hw_ctrl=%u sw_override=%u collapse=%u retain_ff=%u)\n",
++	    GPUCC_CX_GDSCR, v, (v & GDSCR_PWR_ON) ? 1u : 0u,
++	    (v & GDSCR_HW_CONTROL) ? 1u : 0u, (v & GDSCR_SW_OVERRIDE) ? 1u : 0u,
++	    (v & GDSCR_SW_COLLAPSE) ? 1u : 0u, (v & GDSCR_RETAIN_FF) ? 1u : 0u);
++	v = gpu_rd(cc, GPUCC_CX_HW_CTRL);
++	printf("SWEET GPU: gpucc cx_hw_ctrl      +0x%05x = 0x%08x (pwr_on=%u)\n",
++	    GPUCC_CX_HW_CTRL, v, (v & GDSCR_PWR_ON) ? 1u : 0u);
++	for (unsigned i = 0; i < sizeof(cbcr) / sizeof(cbcr[0]); i++) {
++		gpu_print_cbcr("gpucc", cbcr[i].name, cbcr[i].off,
++		    gpu_rd(cc, cbcr[i].off));
++	}
++	v = gpu_rd(cc, GPUCC_GMU_CLK_SRC);
++	printf("SWEET GPU: gpucc gmu_clk_src     +0x%05x = 0x%08x (left as the bootloader set it)\n",
++	    GPUCC_GMU_CLK_SRC, v);
++}
++
++/*
++ * Level 4a: power the GPU CX island. This is the sequence of the phone's own
++ * gdsc-regulator.c: at probe it clears HW_CONTROL and SW_OVERRIDE, and to
++ * enable it refuses to run under HW control, clears SW_COLLAPSE, waits one
++ * microsecond, polls the hw-ctrl register for PWR_ON (100 tries, then a
++ * second round), sets RETAIN_FF when the node asks for it, and waits two
++ * more microseconds.
++ */
++static bool
++gpu_enable_cx_gdsc(vm_offset_t cc)
++{
++	uint32_t v = gpu_rd(cc, GPUCC_CX_GDSCR);
++	bool on = false;
++
++	v &= ~(GDSCR_HW_CONTROL | GDSCR_SW_OVERRIDE);
++	gpu_wr(cc, GPUCC_CX_GDSCR, v);
++
++	v = gpu_rd(cc, GPUCC_CX_GDSCR);
++	if (v & GDSCR_HW_CONTROL) {
++		printf("SWEET GPU: cx gdsc is under HW control (0x%08x); not enabling\n", v);
++		return false;
++	}
++	v &= ~GDSCR_SW_COLLAPSE;
++	gpu_wr(cc, GPUCC_CX_GDSCR, v);
++	delay(1);
++	for (int round = 0; round < 2 && !on; round++) {
++		for (int i = 0; i < 100; i++) {
++			if (gpu_rd(cc, GPUCC_CX_HW_CTRL) & GDSCR_PWR_ON) {
++				on = true;
++				break;
++			}
++			delay(1);
++		}
++	}
++	v = gpu_rd(cc, GPUCC_CX_GDSCR);
++	printf("SWEET GPU: cx gdsc enable -> %s (gdscr 0x%08x, hw_ctrl 0x%08x)\n",
++	    on ? "on" : "TIMEOUT", v, gpu_rd(cc, GPUCC_CX_HW_CTRL));
++	if (!on) {
++		return false;
++	}
++	if (!(v & GDSCR_RETAIN_FF)) {
++		gpu_wr(cc, GPUCC_CX_GDSCR, v | GDSCR_RETAIN_FF);
++	}
++	delay(1);
++	delay(1);
++	return true;
++}
++
++/*
++ * Level 4b: open the branch gates the GMU node lists in the device tree
++ * (gmu_clk, cxo_clk, axi_clk, memnoc_clk, ahb_clk, hub_clk, smmu_vote) plus
++ * the GPU node's snoc_dvm and hub_aon. No rate is set and no clock source is
++ * changed.
++ */
++static bool
++gpu_enable_clocks(void)
++{
++	static const struct {
++		const char *name;
++		uint32_t    off;
++	} gcc_clks[] = {
++		{ "gpu_memnoc_gfx",   GCC_GPU_MEMNOC_GFX },
++		{ "gpu_snoc_dvm_gfx", GCC_GPU_SNOC_DVM_GFX },
++		{ "ddrss_gpu_axi",    GCC_DDRSS_GPU_AXI },
++	};
++	static const struct {
++		const char *name;
++		uint32_t    off;
++	} cc_clks[] = {
++		{ "ahb",              GPUCC_AHB_CLK },
++		{ "cx_gmu",           GPUCC_CX_GMU_CLK },
++		{ "cxo",              GPUCC_CXO_CLK },
++		{ "hlos1_vote_smmu",  GPUCC_HLOS1_VOTE_SMMU },
++		{ "hub_aon",          GPUCC_HUB_AON_CLK },
++		{ "hub_cx_int",       GPUCC_HUB_CX_INT_CLK },
++		{ "cb",               GPUCC_CB_CLK },
++	};
++	vm_offset_t gcc = ml_io_map(GPU_GCC_PA, GPU_GCC_SIZE);
++	vm_offset_t cc = ml_io_map(GPU_GPUCC_PA, GPU_GPUCC_SIZE);
++	bool all = true;
++
++	if (gcc == 0 || cc == 0) {
++		printf("SWEET GPU: clock map failed\n");
++		return false;
++	}
++	for (unsigned i = 0; i < sizeof(gcc_clks) / sizeof(gcc_clks[0]); i++) {
++		uint32_t v = gpu_rd(gcc, gcc_clks[i].off);
++		gpu_wr(gcc, gcc_clks[i].off, v | CBCR_ENABLE);
++		uint32_t rb = gpu_rd(gcc, gcc_clks[i].off);
++		gpu_print_cbcr("gcc", gcc_clks[i].name, gcc_clks[i].off, rb);
++		all &= (rb & CBCR_ENABLE) != 0;
++	}
++	for (unsigned i = 0; i < sizeof(cc_clks) / sizeof(cc_clks[0]); i++) {
++		uint32_t v = gpu_rd(cc, cc_clks[i].off);
++		gpu_wr(cc, cc_clks[i].off, v | CBCR_ENABLE);
++		uint32_t rb = gpu_rd(cc, cc_clks[i].off);
++		gpu_print_cbcr("gpucc", cc_clks[i].name, cc_clks[i].off, rb);
++		all &= (rb & CBCR_ENABLE) != 0;
++	}
++	return all;
++}
++
++/*
++ * Level 5: read the GMU. Every GMU access in KGSL happens after the firmware
++ * image has been written into the ITCM and DTCM; the first register it reads
++ * is the always-on counter, from a6xx_gmu_device_start(), and that read
++ * happens before the CM3 is taken out of reset. The status registers below
++ * are the ones KGSL reads through gmu_core_regread() while the GMU runs.
++ * None of them is written here, and no firmware is loaded, so this is the one
++ * access in the probe that the reference driver never makes in this state.
++ */
++static void
++gpu_probe_gmu(void)
++{
++	vm_offset_t gmu = ml_io_map(GPU_GMU_PA, GPU_GMU_SIZE);
++	uint32_t l0, h0, l1, h1, v;
++
++	if (gmu == 0) {
++		printf("SWEET GPU: GMU map failed\n");
++		return;
++	}
++	l0 = gpu_rd(gmu, GMU_AO_COUNTER_L);
++	h0 = gpu_rd(gmu, GMU_AO_COUNTER_H);
++	delay(1000);
++	l1 = gpu_rd(gmu, GMU_AO_COUNTER_L);
++	h1 = gpu_rd(gmu, GMU_AO_COUNTER_H);
++	printf("SWEET GPU: gmu always-on counter 0x%08x%08x -> 0x%08x%08x after 1 ms (%s)\n",
++	    h0, l0, h1, l1, (l0 != l1 || h0 != h1) ? "running" : "not advancing");
++	v = gpu_rd(gmu, GMU_SPTPRAC_PWR_CLK);
++	printf("SWEET GPU: gmu sptprac status 0x%08x (gx_gdsc_off=%u gx_clk_off=%u sptprac_off=%u sp_clk_off=%u)\n",
++	    v, (v & GX_GDSC_POWER_OFF) ? 1u : 0u, (v & GX_CLK_OFF) ? 1u : 0u,
++	    (v & SPTPRAC_POWER_OFF) ? 1u : 0u, (v & SP_CLK_OFF) ? 1u : 0u);
++	printf("SWEET GPU: gmu cm3_sysreset 0x%08x fw_init_result 0x%08x rpmh_ctrl 0x%08x\n",
++	    gpu_rd(gmu, GMU_CM3_SYSRESET), gpu_rd(gmu, GMU_CM3_FW_INIT_RESULT),
++	    gpu_rd(gmu, GMU_RPMH_CTRL));
++}
++
++void
++sweet_gpu_probe(void)
++{
++	uint32_t level = 0;
++
++	PE_parse_boot_argn("sweetgpu", &level, sizeof(level));
++	if (level == 0) {
++		return;		/* the phone boots exactly as it does today */
++	}
++	printf("SWEET GPU: probe level %u, Adreno 642L, chip id 0x%08x (device tree)\n",
++	    level, GPU_CHIPID_DT);
++
++	printf("SWEET GPU: level 1: reading the GPU clocks in GCC (no writes)\n");
++	gpu_probe_gcc();
++	if (level < 2) {
++		goto done;
++	}
++	printf("SWEET GPU: level 2: opening the gate in front of the GPUCC block (write)\n");
++	if (!gpu_enable_cfg_ahb()) {
++		printf("SWEET GPU: cfg-ahb vote failed; stopping\n");
++		return;
++	}
++	if (level < 3) {
++		goto done;
++	}
++	printf("SWEET GPU: level 3: reading the GPUCC block (no writes)\n");
++	gpu_probe_gpucc();
++	if (level < 4) {
++		goto done;
++	}
++	printf("SWEET GPU: level 4: powering the GPU CX island (writes)\n");
++	{
++		vm_offset_t cc = ml_io_map(GPU_GPUCC_PA, GPU_GPUCC_SIZE);
++
++		if (cc == 0) {
++			printf("SWEET GPU: GPUCC map failed; stopping\n");
++			return;
++		}
++		if (!gpu_enable_cx_gdsc(cc)) {
++			printf("SWEET GPU: GPU CX island did not power up; stopping\n");
++			return;
++		}
++	}
++	printf("SWEET GPU: level 4: enabling the GMU clocks (writes)\n");
++	if (!gpu_enable_clocks()) {
++		printf("SWEET GPU: a clock did not enable; stopping before the GMU\n");
++		return;
++	}
++	if (level < 5) {
++		goto done;
++	}
++	printf("SWEET GPU: level 5: reading the GMU block (no writes)\n");
++	gpu_probe_gmu();
++done:
++	printf("SWEET GPU: level %u done; the GPU core (GX) was not touched\n", level);
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
