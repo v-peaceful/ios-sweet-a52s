@@ -137,7 +137,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	return ((cntv_ctl & CNTV_CTL_EL0_ISTATUS) != 0) ? TRUE : FALSE;
  }
  
-@@ -2272,9 +2310,15 @@
+@@ -2272,9 +2310,18 @@
  {
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
@@ -146,8 +146,11 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 -	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
 +	if (sweet_use_ptimer) {
 +		__builtin_arm_wsr64("CNTP_CTL_EL0", cntvctl);
-+		/* disable the virtual timer as a precaution, as its registers reset to architecturally unknown values */
-+		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
++		/* The virtual timer's control register is deliberately NOT
++		 * touched here: on the A52s that write is an undefined
++		 * instruction at EL1 (2026-12-14: the kernel died on it right
++		 * after this one had succeeded). Nothing else uses the virtual
++		 * timer when the physical one is selected. */
 +	} else {
 +		__builtin_arm_wsr64("CNTV_CTL_EL0", cntvctl);
 +		/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
