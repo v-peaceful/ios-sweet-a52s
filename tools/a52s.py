@@ -70,7 +70,8 @@ XNU_CMDLINE = ("debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam "
                "-noprogress rd=ufsroot0 ufsoffset=0x%x "
                "unentitled_ios_sim_launch=1 ignition_level=1 "
                "wdt_test=no_user_checkin ufsrw=1 rootrw=1 "
-               "launchd_unsecure_cache=1 wdt=-1 sweetfb_hz=30" % IOS_ROOT_OFFSET)
+               "launchd_unsecure_cache=1 wdt=-1 sweetfb_hz=30 ufslogsecs=1"
+               % IOS_ROOT_OFFSET)
 
 
 # ----------------------------------------------------------------- helpers
