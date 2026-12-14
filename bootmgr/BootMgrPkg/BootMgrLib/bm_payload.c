@@ -65,9 +65,20 @@ int bm_payload_check(const void *data, size_t len, char *why, size_t whylen)
 			bm_snprintf (why, whylen, "the ADT runs past the payload");
 		return -1;
 	}
-	if (p->phys_base < p->virt_base) {
+	/* A physical address and a virtual one are different things and are
+	 * not compared: on the A52s the kernel's physical base is 0x100000000
+	 * and its virtual base 0xfffffe0006000000, so "phys_base must not be
+	 * below virt_base" (a check that stood here until build #67) refused
+	 * every real payload. What must hold is that there is a window and an
+	 * image to put in it. */
+	if (p->mem_size == 0) {
 		if (why && whylen)
-			bm_snprintf (why, whylen, "phys_base is below virt_base");
+			bm_snprintf (why, whylen, "mem_size is zero");
+		return -1;
+	}
+	if (p->kernel_end <= p->virt_base) {
+		if (why && whylen)
+			bm_snprintf (why, whylen, "the kernel image is empty");
 		return -1;
 	}
 	return 0;

@@ -900,6 +900,14 @@ BmFlush (
   IN UINT64 Size
   );
 
+VOID EFIAPI
+BmElState (
+  OUT UINT64 *El,
+  OUT UINT64 *HcrEl2,
+  OUT UINT64 *CnthctlEl2,
+  OUT UINT64 *Sctlr
+  );
+
 /* One line of the hand-off, on the panel and in the persistent log. */
 static VOID
 bm_uefi_note (
@@ -1195,6 +1203,27 @@ bm_uefi_jump_to (
 	UINT32  DescVersion = 0;
 	VOID   *Map = NULL;
 	BOOLEAN FirmwareStopped = FALSE;
+	UINT64  El = 0, HcrEl2 = 0, CnthctlEl2 = 0, Sctlr = 0;
+	CHAR8   Line[160];
+
+	/* The privilege level the kernel is entered at, written before
+	 * anything else: a kernel that faults on a register it may not
+	 * touch at that level is otherwise a guess. Anything but 1 or 2 is
+	 * not a level and is reported as such, never as a level. */
+	BmElState (&El, &HcrEl2, &CnthctlEl2, &Sctlr);
+	if (El != 1 && El != 2) {
+		AsciiSPrint (Line, sizeof (Line),
+			"hand-off: the exception level could not be read (0x%lx)", El);
+	} else if (El == 2) {
+		AsciiSPrint (Line, sizeof (Line),
+			"hand-off at EL2: HCR_EL2 0x%lx CNTHCTL_EL2 0x%lx SCTLR_EL2 0x%lx",
+			HcrEl2, CnthctlEl2, Sctlr);
+	} else {
+		AsciiSPrint (Line, sizeof (Line),
+			"hand-off at EL%x: SCTLR 0x%lx (MMU %a)",
+			(UINTN)El, Sctlr, (Sctlr & 1) ? "on" : "off");
+	}
+	bm_uefi_note (Line);
 
 	/* End the firmware: from here on only the kernel runs. Getting the
 	 * memory map and leaving may need a second try -- that is the

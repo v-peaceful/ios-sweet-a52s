@@ -414,12 +414,18 @@ static void host_log(void *vctx, const char *msg)
 
 static void test_payload(void)
 {
-	/* A synthetic payload: one segment, a 64-byte ADT, a command line. */
-	const uint64_t virt_base = 0x100000000ULL;
-	const uint64_t phys_base = 0x100000000ULL;
+	/* A synthetic payload: one segment, a 64-byte ADT, a command line.
+	 * The addresses are the real ones of the A52s kernel (what
+	 * plan/tools/mkpayload.py writes): the virtual base is near the top of
+	 * the address space and the physical base at 1 GiB. With equal
+	 * bases, as this test once had, a check that compares the physical
+	 * base with the virtual one passes here and rejects every real
+	 * payload on the phone (build #67: "phys_base is below virt_base"). */
+	const uint64_t virt_base = 0xfffffe0006000000ULL;
+	const uint64_t phys_base = 0x0000000100000000ULL;
 	const uint64_t mem_size  = 0x01000000ULL;	/* 16 MiB is enough to test */
-	const uint64_t entry_va  = 0x100004000ULL;
-	const uint64_t kernel_end = 0x100010000ULL;
+	const uint64_t entry_va  = virt_base + 0x4000ULL;
+	const uint64_t kernel_end = virt_base + 0x10000ULL;
 	const uint64_t adt_off = 0x400;
 	const uint64_t adt_size = 64;
 

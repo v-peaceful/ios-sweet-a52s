@@ -37,6 +37,37 @@ ASM_FUNC(BmFlush)
 2:
 	ret
 
+// Which exception level the firmware runs at, and the registers that
+// decide what a kernel may touch once it has been entered. The EL2
+// registers are read only at EL2: reading them at EL1 is undefined, and
+// an access to the virtual timer's registers is undefined at EL2 unless
+// HCR_EL2.E2H is set -- either would explain a kernel that crashes on
+// its first timer instruction.
+// x0..x3 = where to store CurrentEL (1 or 2), HCR_EL2, CNTHCTL_EL2 and
+// SCTLR_EL2 (at EL2) or SCTLR_EL1 (at EL1). The EL2 registers are left zero
+// at EL1, where they cannot be read. The values travel in x4-x7, because
+// x0-x3 hold the caller's pointers (build #69 read them as if they were
+// the results and logged a stack address as the exception level).
+ASM_FUNC(BmElState)
+	mrs	x4, CurrentEL
+	lsr	x4, x4, #2
+	mov	x5, xzr
+	mov	x6, xzr
+	cmp	x4, #2
+	b.ne	1f
+	mrs	x5, hcr_el2
+	mrs	x6, cnthctl_el2
+	mrs	x7, sctlr_el2
+	b	2f
+1:
+	mrs	x7, sctlr_el1
+2:
+	str	x4, [x0]
+	str	x5, [x1]
+	str	x6, [x2]
+	str	x7, [x3]
+	ret
+
 ASM_FUNC(BmEnter)
 	msr	daifset, #15
 

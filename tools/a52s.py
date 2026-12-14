@@ -69,7 +69,7 @@ IOS_ROOT_OFFSET = 0x40000000
 XNU_CMDLINE = ("debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam "
                "-noprogress rd=ufsroot0 ufsoffset=0x%x "
                "unentitled_ios_sim_launch=1 ignition_level=1 "
-               "wdt_test=no_user_checkin ufsrw=1 rootrw=1 "
+               "wdt_test=no_user_checkin ufsrw=1 rootrw=1 sweettimer=phys "
                "launchd_unsecure_cache=1 wdt=-1 sweetfb_hz=30" % IOS_ROOT_OFFSET)
 
 
@@ -154,14 +154,18 @@ def bootmgr_dir():
     manager is uefi-selector/bootmgr) and in tools/ in the port's git
     repository (where it is bootmgr/)."""
     for cand in (os.path.join(ROOT, "uefi-selector", "bootmgr"), os.path.join(ROOT, "bootmgr")):
-        if os.path.isdir(os.path.join(cand, "make-esp.ps1")):
+        if os.path.isfile(os.path.join(cand, "make-esp.ps1")):
             return cand
     die("the boot manager (make-esp.ps1) is neither in uefi-selector\\bootmgr nor in bootmgr")
 
 
 def push_to_phone(src, dst="/data/local/tmp/"):
-    adb("push", src, dst)
-    return dst + os.path.basename(src)
+    # Name the destination FILE. With only the folder, adb in TWRP now and
+    # then answers "remote couldn't create file: Is a directory" (seen
+    # 2026-12-08 and 2026-12-13).
+    target = dst + os.path.basename(src) if dst.endswith("/") else dst
+    adb("push", src, target)
+    return target
 
 
 def pull_from_phone(src, dst):
@@ -353,10 +357,11 @@ def cmd_root(args):
     eventually the iOS system) and cannot be undone. It refuses to run
     without --force, so that it is never started by accident.
 
-    The image is copied in pieces over adb; pieces that are all zero are
-    skipped after the region has been zeroed on the phone itself, which is
-    much faster than sending zeros. A few pieces are read back afterwards
-    and compared.
+    The image is copied in pieces over adb. Before a piece is sent, what
+    is on the phone at its place is read back and compared with it, so a
+    run that was interrupted goes on where the last one stopped (start the
+    same command again), and pieces that are all zero cost one read. Every
+    piece that is written is read back from the storage afterwards.
     """
     need_phone("recovery")
     if not args.force:
@@ -380,18 +385,30 @@ def cmd_root(args):
 
     say("userdata: %d bytes; the image goes to 0x%x..0x%x"
         % (size, IOS_ROOT_OFFSET, IOS_ROOT_OFFSET + img_size))
-    say("zeroing that region on the phone ...")
-    adb_sh("dd if=/dev/zero of=%s bs=4194304 seek=%d count=%d conv=notrunc,fsync 2>&1 | tail -1"
-           % (part, IOS_ROOT_OFFSET >> 22, (img_size + (1 << 22) - 1) >> 22), check=False)
+    if args.zero:
+        say("zeroing that region on the phone ...")
+        adb_sh("dd if=/dev/zero of=%s bs=4194304 seek=%d count=%d conv=notrunc,fsync 2>&1 | tail -1"
+               % (part, IOS_ROOT_OFFSET >> 22, (img_size + (1 << 22) - 1) >> 22), check=False)
 
-    # Check that the region is really zero before skipping zero pieces.
-    probe = adb_sh("dd if=%s bs=4096 skip=%d count=1 2>/dev/null | od -An -tx1"
-                   % (part, IOS_ROOT_OFFSET >> 12), check=False)
-    if probe.strip(" \n\r\t0"):
-        die("userdata +0x%x still holds data after zeroing (%s...)"
-            % (IOS_ROOT_OFFSET, probe[:32]))
-
-    chunk = 32 * 1024 * 1024
+    # Every piece is first read back from the partition and compared with
+    # the image; only a piece that differs is sent. So a run that was cut
+    # off (or whose link dropped) is simply started again and goes on where
+    # the last one stopped, and pieces that are all zero need no zeroing
+    # first: one that is not zero on the phone is written like any other.
+    # (Before 2026-12-14 zero pieces were skipped after a zeroing step,
+    # which had to be repeated after every interrupted run.)
+    #
+    # How a piece reaches the storage. By default it is first copied into
+    # the phone's own memory (adb push), its checksum is compared there,
+    # and the phone then writes it to the partition itself, with nothing
+    # flowing over the cable meanwhile. The direct way (--stream: the bytes
+    # are piped straight into dd) lost the connection to TWRP three times
+    # on 2026-12-13, after 2016, 2016 and 4096 MiB ("no devices/emulators
+    # found" / "device offline", then the phone stayed "offline" until TWRP
+    # was restarted).
+    chunk = max(4, int(args.chunk_mib)) * 1024 * 1024
+    piece_remote = "/data/local/tmp/root-piece.bin"
+    piece_local = os.path.join(BACKUP, "logs", "root-piece.bin")
     written = skipped = 0
     checks = []
     started = time.time()
@@ -399,36 +416,96 @@ def cmd_root(args):
         off = 0
         while off < img_size:
             data = fh.read(min(chunk, img_size - off))
-            if any(data):
-                # exec-in gives the command our bytes on its stdin, with no
-                # terminal in between; dd with no if= reads stdin.
+            where = IOS_ROOT_OFFSET + off
+            want = hashlib.md5(data).hexdigest()
+            # A command's answer is asked for again when it is not a
+            # checksum: on 2026-12-14 one md5sum answer came back as "*"
+            # while the file in the phone's memory was in fact correct.
+            got = None
+            for attempt in range(3):
+                got = adb_sh("dd if=%s bs=1048576 skip=%d count=%d 2>/dev/null | md5sum"
+                             % (part, where >> 20, len(data) >> 20), check=False)
+                tokens = got.split()[0:1]
+                if tokens and len(tokens[0]) == 32:
+                    got = tokens
+                    break
+                say("  (the answer for 0x%x was not a checksum: %r; asking again)"
+                    % (where, got.strip()[-160:]))
+                time.sleep(2)
+            if not (got and len(got[0]) == 32):
+                die("cannot read 0x%x back from the phone: %r" % (where, got.strip()[-200:]))
+            if got and got[0] == want:
+                skipped += len(data)
+                off += len(data)
+                if off % (1024 * 1024 * 1024) < chunk:
+                    say("  %5.1f%%  (%d MiB written, %d MiB already right, %d s)"
+                        % (100.0 * off / img_size, written >> 20, skipped >> 20,
+                           time.time() - started))
+                continue
+            if args.stream:
+                # exec-in gives the command our bytes on its stdin, with
+                # no terminal in between; dd with no if= reads stdin.
                 cmd = [ADB, "exec-in", "dd of=%s bs=4096 seek=%d count=%d conv=notrunc,fsync"
-                       % (part, (IOS_ROOT_OFFSET + off) >> 12, len(data) >> 12)]
+                       % (part, where >> 12, len(data) >> 12)]
                 p = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 if p.returncode != 0:
                     die("writing at 0x%x failed: %s"
-                        % (IOS_ROOT_OFFSET + off, p.stderr.decode(errors="replace")[-200:]))
-                written += len(data)
-                checks.append((off, hashlib.md5(data[:4096]).hexdigest()))
+                        % (where, p.stderr.decode(errors="replace")[-200:]))
             else:
-                skipped += len(data)
+                with open(piece_local, "wb") as piece:
+                    piece.write(data)
+                p = subprocess.run([ADB, "push", piece_local, piece_remote],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if p.returncode != 0:
+                    die("copying the piece at 0x%x into the phone's memory failed: %s"
+                        % (where, p.stderr.decode(errors="replace")[-200:]))
+                got = None
+                for attempt in range(3):
+                    got = adb_sh("md5sum %s" % piece_remote, check=False).split()[0:1]
+                    if got and got[0] == want:
+                        break
+                    time.sleep(2)
+                if got != [want]:
+                    die("the piece at 0x%x arrived damaged in the phone's memory (%s)"
+                        % (where, got))
+                out = adb_sh("sync; dd if=%s of=%s bs=4096 seek=%d count=%d conv=notrunc 2>/dev/null "
+                             "&& sync && rm -f %s && echo PIECE-OK"
+                             % (piece_remote, part, where >> 12, len(data) >> 12, piece_remote),
+                             check=False)
+                if "PIECE-OK" not in out:
+                    die("writing the piece at 0x%x on the phone failed: %s"
+                        % (where, out[-200:]))
+            # What went to the storage is read back from the storage (asked
+            # for again when the answer is not a checksum: on 2026-12-14
+            # two answers came back as "*" while the storage was in fact
+            # correct, each time on the first command after a write).
+            back = None
+            for attempt in range(3):
+                back = adb_sh("dd if=%s bs=1048576 skip=%d count=%d 2>/dev/null | md5sum"
+                              % (part, where >> 20, len(data) >> 20), check=False)
+                back = back.split()[0:1]
+                if back and len(back[0]) == 32:
+                    break
+                say("  (the read-back answer at 0x%x was not a checksum: %r; asking again)"
+                    % (where, back))
+                time.sleep(2)
+            if back != [want]:
+                die("the piece at 0x%x does not read back from the phone (phone %s, image %s)"
+                    % (where, back, want))
+            written += len(data)
+            checks.append((off, hashlib.md5(data[:4096]).hexdigest()))
             off += len(data)
             if off % (1024 * 1024 * 1024) < chunk:
-                say("  %5.1f%%  (%d MiB written, %d MiB skipped as zero, %d s)"
+                say("  %5.1f%%  (%d MiB written, %d MiB already right, %d s)"
                     % (100.0 * off / img_size, written >> 20, skipped >> 20,
                        time.time() - started))
-
-    # Read the first, a middle and the last written piece back and compare.
-    if checks:
-        for index in sorted({0, len(checks) // 2, len(checks) - 1}):
-            off, want = checks[index]
-            got = adb_sh("dd if=%s bs=4096 skip=%d count=1 2>/dev/null | md5sum"
-                         % (part, (IOS_ROOT_OFFSET + off) >> 12), check=False).split()[0:1]
-            if got != [want]:
-                die("read-back mismatch at 0x%x (phone %s, image %s)"
-                    % (IOS_ROOT_OFFSET + off, got, want))
-    say("done: %d bytes written, %d bytes of zeros skipped, read-back OK (%d s)"
-        % (written, skipped, time.time() - started))
+    try:
+        os.remove(piece_local)
+    except OSError:
+        pass
+    adb_sh("rm -f %s; sync" % piece_remote, check=False)
+    say("done: %d bytes written, %d bytes already right on the phone, every piece "
+        "read back from the storage (%d s)" % (written, skipped, time.time() - started))
     say("the kernel finds it with rd=ufsroot0 ufsoffset=0x%x" % IOS_ROOT_OFFSET)
 
 
@@ -693,6 +770,17 @@ def main():
                                       "the one built for this phone (xnu)")
     parser.add_argument("--reboot", action="store_true",
                         help="reboot into the system when done")
+    parser.add_argument("--chunk-mib", type=int, default=512,
+                        help="root: size of the pieces the image is sent in, "
+                             "in MiB (default 512)")
+    parser.add_argument("--stream", action="store_true",
+                        help="root: pipe each piece straight into the phone's "
+                             "dd instead of copying it into the phone's memory "
+                             "first (lost the connection three times)")
+    parser.add_argument("--zero", action="store_true",
+                        help="root: fill the region with zeros before writing "
+                             "(not needed: every piece is compared with what "
+                             "is on the phone first)")
     args = parser.parse_args(sys.argv[2:])
 
     try:

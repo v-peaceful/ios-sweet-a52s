@@ -100,8 +100,18 @@ bm_app_status (
   IN CONST CHAR8 *Text
   )
 {
+	CHAR8   Line[BM_STATUS_MAX + 16];
+
 	AsciiStrCpyS (mMenu.status, sizeof (mMenu.status), Text);
 	bm_app_draw ();
+
+	/* The status line is also kept in the log: the reason an entry
+	 * failed used to be shown on the screen only, so it was lost unless
+	 * someone photographed it (the first iOS attempt, 2026-12-13). */
+	AsciiSPrint (Line, sizeof (Line), "status: %a", Text);
+	BmEspLogWrite (Line, AsciiStrLen (Line));
+	BmEspLogWrite ("\n", 1);
+	BmEspLogFlush ();
 }
 
 STATIC
