@@ -1,0 +1,19 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2273,8 +2273,13 @@
+ 	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+ 
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", cntvctl);
+-	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
+-	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
++	/* sweet: the physical timer's control register is deliberately NOT
++	 * touched here. On the A52s that write is an undefined instruction at
++	 * EL1 (2026-12-14: the kernel died on it on every boot, right after
++	 * the write to the virtual timer above had succeeded; the phone's
++	 * hypervisor keeps the kernel away from the physical timer, and
++	 * Android's own kernel uses the virtual one). The physical timer was
++	 * never enabled, so there is nothing to mask. */
+ }
+ 
+ void
