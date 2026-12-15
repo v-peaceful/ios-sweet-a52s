@@ -1,0 +1,123 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -137,6 +137,45 @@
+  * for it (adreno_get_chipid() reads the "qcom,chipid" property). */
+ #define GPU_CHIPID_DT		0x06030500u
+ 
++/*
++ * Map each block once. XNU's ml_io_map() allocates from an 8 MiB io_submap
++ * (osfmk/arm/io_map.c, IO_MAP_SIZE) and nothing here unmaps it, so a fresh
++ * mapping on every probe step exhausted the submap and panicked in kmem_alloc
++ * at level 4 clock 4 (GCC alone is 0x1f0000 = nearly 2 MiB).
++ */
++static vm_offset_t
++gpu_map_gcc(void)
++{
++	static vm_offset_t gcc;
++
++	if (gcc == 0) {
++		gcc = ml_io_map(GPU_GCC_PA, GPU_GCC_SIZE);
++	}
++	return gcc;
++}
++
++static vm_offset_t
++gpu_map_gpucc(void)
++{
++	static vm_offset_t cc;
++
++	if (cc == 0) {
++		cc = ml_io_map(GPU_GPUCC_PA, GPU_GPUCC_SIZE);
++	}
++	return cc;
++}
++
++static vm_offset_t
++gpu_map_gmu(void)
++{
++	static vm_offset_t gmu;
++
++	if (gmu == 0) {
++		gmu = ml_io_map(GPU_GMU_PA, GPU_GMU_SIZE);
++	}
++	return gmu;
++}
++
+ static uint32_t
+ gpu_rd(vm_offset_t base, uint32_t off)
+ {
+@@ -175,7 +214,7 @@
+ 		{ "ddrss_gpu_axi",    GCC_DDRSS_GPU_AXI },
+ 		{ "gpu_iref_en",      GCC_GPU_IREF_EN },
+ 	};
+-	vm_offset_t gcc = ml_io_map(GPU_GCC_PA, GPU_GCC_SIZE);
++	vm_offset_t gcc = gpu_map_gcc();
+ 
+ 	if (gcc == 0) {
+ 		printf("SWEET GPU: GCC map failed\n");
+@@ -194,7 +233,7 @@
+ static bool
+ gpu_enable_cfg_ahb(void)
+ {
+-	vm_offset_t gcc = ml_io_map(GPU_GCC_PA, GPU_GCC_SIZE);
++	vm_offset_t gcc = gpu_map_gcc();
+ 	uint32_t v, rb;
+ 
+ 	if (gcc == 0) {
+@@ -228,7 +267,7 @@
+ 		{ "hub_cx_int",       GPUCC_HUB_CX_INT_CLK },
+ 		{ "cb",               GPUCC_CB_CLK },
+ 	};
+-	vm_offset_t cc = ml_io_map(GPU_GPUCC_PA, GPU_GPUCC_SIZE);
++	vm_offset_t cc = gpu_map_gpucc();
+ 	uint32_t v;
+ 
+ 	if (cc == 0) {
+@@ -325,7 +364,7 @@
+ static bool
+ gpu_enable_gpll0_votes(void)
+ {
+-	vm_offset_t gcc = ml_io_map(GPU_GCC_PA, GPU_GCC_SIZE);
++	vm_offset_t gcc = gpu_map_gcc();
+ 	uint32_t v, want, rb;
+ 
+ 	if (gcc == 0) {
+@@ -414,8 +453,8 @@
+ 	printf("SWEET GPU: level 4 clock 4: entering gpu_enable_clocks at t=%llu (3 s)\n",
+ 	    (unsigned long long)mach_absolute_time());
+ 	delay(3000000);
+-	gcc = ml_io_map(GPU_GCC_PA, GPU_GCC_SIZE);
+-	cc = ml_io_map(GPU_GPUCC_PA, GPU_GPUCC_SIZE);
++	gcc = gpu_map_gcc();
++	cc = gpu_map_gpucc();
+ 	if (gcc == 0 || cc == 0) {
+ 		printf("SWEET GPU: clock map failed\n");
+ 		return false;
+@@ -468,7 +507,7 @@
+ static void
+ gpu_probe_gmu(void)
+ {
+-	vm_offset_t gmu = ml_io_map(GPU_GMU_PA, GPU_GMU_SIZE);
++	vm_offset_t gmu = gpu_map_gmu();
+ 	uint32_t l0, h0, l1, h1, v;
+ 
+ 	if (gmu == 0) {
+@@ -528,7 +567,7 @@
+ 	}
+ 	printf("SWEET GPU: level 4: powering the GPU CX island (writes)\n");
+ 	{
+-		vm_offset_t cc = ml_io_map(GPU_GPUCC_PA, GPU_GPUCC_SIZE);
++		vm_offset_t cc = gpu_map_gpucc();
+ 
+ 		if (cc == 0) {
+ 			printf("SWEET GPU: GPUCC map failed; stopping\n");
+@@ -555,7 +594,7 @@
+ 		return;
+ 	}
+ 	{
+-		vm_offset_t cc = ml_io_map(GPU_GPUCC_PA, GPU_GPUCC_SIZE);
++		vm_offset_t cc = gpu_map_gpucc();
+ 
+ 		if (cc == 0) {
+ 			printf("SWEET GPU: GPUCC map failed; stopping\n");
