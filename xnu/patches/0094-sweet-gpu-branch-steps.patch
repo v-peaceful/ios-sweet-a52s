@@ -1,0 +1,40 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -417,16 +417,32 @@
+ 		return false;
+ 	}
+ 	for (unsigned i = 0; i < sizeof(gcc_clks) / sizeof(gcc_clks[0]); i++) {
+-		uint32_t v = gpu_rd(gcc, gcc_clks[i].off);
++		uint32_t v, rb;
++
++		printf("SWEET GPU: level 4 clock 4: reading gcc %s +0x%05x in 3 s\n",
++		    gcc_clks[i].name, gcc_clks[i].off);
++		delay(3000000);
++		v = gpu_rd(gcc, gcc_clks[i].off);
++		printf("SWEET GPU: level 4 clock 4: gcc %s old 0x%08x; writing 0x%08x in 3 s\n",
++		    gcc_clks[i].name, v, v | CBCR_ENABLE);
++		delay(3000000);
+ 		gpu_wr(gcc, gcc_clks[i].off, v | CBCR_ENABLE);
+-		uint32_t rb = gpu_rd(gcc, gcc_clks[i].off);
++		rb = gpu_rd(gcc, gcc_clks[i].off);
+ 		gpu_print_cbcr("gcc", gcc_clks[i].name, gcc_clks[i].off, rb);
+ 		all &= (rb & CBCR_ENABLE) != 0;
+ 	}
+ 	for (unsigned i = 0; i < sizeof(cc_clks) / sizeof(cc_clks[0]); i++) {
+-		uint32_t v = gpu_rd(cc, cc_clks[i].off);
++		uint32_t v, rb;
++
++		printf("SWEET GPU: level 4 clock 4: reading gpucc %s +0x%05x in 3 s\n",
++		    cc_clks[i].name, cc_clks[i].off);
++		delay(3000000);
++		v = gpu_rd(cc, cc_clks[i].off);
++		printf("SWEET GPU: level 4 clock 4: gpucc %s old 0x%08x; writing 0x%08x in 3 s\n",
++		    cc_clks[i].name, v, v | CBCR_ENABLE);
++		delay(3000000);
+ 		gpu_wr(cc, cc_clks[i].off, v | CBCR_ENABLE);
+-		uint32_t rb = gpu_rd(cc, cc_clks[i].off);
++		rb = gpu_rd(cc, cc_clks[i].off);
+ 		gpu_print_cbcr("gpucc", cc_clks[i].name, cc_clks[i].off, rb);
+ 		all &= (rb & CBCR_ENABLE) != 0;
+ 	}
