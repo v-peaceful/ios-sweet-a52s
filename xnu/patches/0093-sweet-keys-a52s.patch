@@ -1,0 +1,104 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index a148608..43cbf71 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -1,6 +1,20 @@
+ /*
+- * Minimal polled SWEET keys. Call once after the scheduler is running.
+- * See hw-report.md: volume-up is PM6150L SID 4, NOT PM6150 SID 0.
++ * Minimal polled SWEET keys (Samsung Galaxy A52s 5G, SM7325).
++ * Call once after the scheduler is running.
++ *
++ * Wiring from this phone's own device tree (backup/a52s-backup/a52s.dtb):
++ *  - /soc/qcom,spmi@c440000 (spmi-pmic-arb): core 0xc440000, obsrvr
++ *    0xe600000, cnfg 0xc40a000 (same arbiter bases as the upstream driver);
++ *  - pmk8350@0 (SID 0) pon_hlos@1300: PON_RT_STS = 0x1310 (base + 0x10);
++ *    gen3 bits: RESIN_N = bit 6 (0x40), KPDPWR_N = bit 7 (0x80)
++ *    (drivers/input/misc/qpnp-power-on.c, qpnp_pon_input_dispatch());
++ *    DT qcom,pon_1 (kpdpwr) = KEY_POWER, qcom,pon_2 (resin) = KEY_VOLUMEDOWN;
++ *  - pm7325@1 (SID 1) pinctrl@8800: gpio-keys vol_up = GPIO6, active low,
++ *    linux,code 0x73 (KEY_VOLUMEUP). Each PMIC GPIO pin is a 0x100-byte SPMI
++ *    peripheral: pad base = 0x8800 + (6 - 1) * 0x100 = 0x8d00, PPID 0x18d.
++ *    pinctrl-spmi-gpio.c: RT_STS 0x10 bit 0 = level, MODE_CTL 0x40,
++ *    EN_CTL 0x46 (bit 7 master enable), TYPE/SUBTYPE 0x04/0x05.
++ *
+  * PMIC access is READ ONLY: the sole MMIO write issues EXT_READL on an
+  * observer channel. No PMIC config, IRQ acknowledge or reset writes exist.
+  */
+@@ -20,10 +34,20 @@ void sweet_keys_init(void);
+ #define KEYS_CORE_PA     0x0c440000u
+ #define KEYS_OBS_PA      0x0e600000u
+ #define KEYS_CNFG_PA     0x0c40a000u
+-#define KEYS_PON_RT      0x0810u
+-#define KEYS_GPIO_RT     0xc110u
++#define KEYS_PON_PPID    0x013u	/* PMK8350 pon_hlos@1300, SID 0 */
++#define KEYS_GPIO_PPID   0x18du	/* PM7325 GPIO6 pad @0x8d00, SID 1 */
++#define KEYS_PON_SUBTYPE 0x05u	/* 0x1305: PON peripheral subtype */
++#define KEYS_PON_RT      0x10u	/* PON_RT_STS at 0x1310 */
++#define KEYS_GPIO_SUBTYPE 0x05u	/* 0x8d05: GPIO peripheral subtype */
++#define KEYS_GPIO_RT     0x10u	/* PMIC_MPP_REG_RT_STS */
++#define KEYS_GPIO_MODE   0x40u	/* PMIC_GPIO_REG_MODE_CTL */
++#define KEYS_GPIO_EN     0x46u	/* PMIC_GPIO_REG_EN_CTL */
+ #define KEYS_NO_APID     0xffffu
+ 
++/* qpnp-power-on.c, gen3 (PMK8350) PON_RT_STS bits */
++#define KEYS_PON_KPDPWR  0x80u
++#define KEYS_PON_RESIN   0x40u
++
+ static vm_offset_t keys_core, keys_obs, keys_cnfg;
+ static uint16_t keys_pon_apid = KEYS_NO_APID, keys_gpio_apid = KEYS_NO_APID;
+ static uint32_t keys_version, keys_last_status;
+@@ -101,7 +125,11 @@ keys_thread(void *arg, wait_result_t result)
+ 		uint8_t pon = 0, gpio = 0;
+ 		bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+ 		bool gok = keys_read(keys_gpio_apid, KEYS_GPIO_RT, &gpio);
+-		int now[3] = {!!(pon & 1u), !(gpio & 1u), !!(pon & 2u)};
++		int now[3] = {
++		    pok && (pon & KEYS_PON_KPDPWR) != 0,	/* 0: power (KPDPWR) */
++		    gok && (gpio & 1u) == 0,			/* 1: volume up (active low) */
++		    pok && (pon & KEYS_PON_RESIN) != 0,	/* 2: volume down (RESIN) */
++		};
+ 		if (!pok || !gok) {
+ 			if ((errors++ % 250u) == 0) {
+ 				printf("SWEET KEYS: read error pon-ok=%d gpio-ok=%d arb-status=%#x\n",
+@@ -113,7 +141,7 @@ keys_thread(void *arg, wait_result_t result)
+ 		for (int k = 0; k < 3; ++k) {
+ 			if ((k == 1 ? gok : pok) && now[k] != state[k]) {
+ 				state[k] = now[k];
+-				printf("SWEET KEYS: key=%d down=%d pon=%#x gpio4:c110=%#x\n",
++				printf("SWEET KEYS: key=%d down=%d pon=%#x gpio6=%#x\n",
+ 				    k, state[k], pon, gpio);
+ 				sweet_hid_key(k, state[k]);
+ 			}
+@@ -151,17 +179,23 @@ sweet_keys_init(void)
+ 		    keys_version, count);
+ 		return;
+ 	}
+-	keys_pon_apid = keys_find_apid(0x008, count);
+-	keys_gpio_apid = keys_find_apid(0x4c1, count);
+-	uint8_t pon = 0, gpio = 0, mode = 0, en = 0, subtype = 0;
++	keys_pon_apid = keys_find_apid(KEYS_PON_PPID, count);
++	keys_gpio_apid = keys_find_apid(KEYS_GPIO_PPID, count);
++	uint8_t pon = 0, gpio = 0, mode = 0, en = 0, subtype = 0, ponsub = 0;
+ 	bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+ 	bool gok = keys_read(keys_gpio_apid, KEYS_GPIO_RT, &gpio);
+-	bool mok = keys_read(keys_gpio_apid, 0xc140, &mode);
+-	bool eok = keys_read(keys_gpio_apid, 0xc146, &en);
+-	bool sok = keys_read(keys_gpio_apid, 0xc105, &subtype);
+-	printf("SWEET KEYS: arb=%#x apids=%u pon-apid=%u gpio4-apid=%u pon=%#x/%d gpio=%#x/%d mode=%#x/%d en=%#x/%d subtype=%#x/%d\n",
++	bool mok = keys_read(keys_gpio_apid, KEYS_GPIO_MODE, &mode);
++	bool eok = keys_read(keys_gpio_apid, KEYS_GPIO_EN, &en);
++	bool sok = keys_read(keys_gpio_apid, KEYS_GPIO_SUBTYPE, &subtype);
++	bool psok = keys_read(keys_pon_apid, KEYS_PON_SUBTYPE, &ponsub);
++	printf("SWEET KEYS: arb=%#x apids=%u pon-apid=%u gpio6-apid=%u ponsub=%#x/%d pon=%#x/%d gpio=%#x/%d mode=%#x/%d en=%#x/%d subtype=%#x/%d\n",
+ 	    keys_version, count, keys_pon_apid, keys_gpio_apid,
+-	    pon, pok, gpio, gok, mode, mok, en, eok, subtype, sok);
++	    ponsub, psok, pon, pok, gpio, gok, mode, mok, en, eok, subtype, sok);
++	/* PON gen3 HLOS subtype is 0x09 (qpnp-power-on.c PON_GEN3_HLOS). */
++	if (!psok || ponsub != 0x09u) {
++		printf("SWEET KEYS: PON subtype is not gen3 HLOS (0x09); power/volume-down withheld\n");
++		keys_pon_apid = KEYS_NO_APID;
++	}
+ 	/* GPIO configuration belongs to firmware. Diagnose, never repair it here. */
+ 	unsigned dir = subtype >= 0x10u && subtype <= 0x13u ?
+ 	    mode & 3u : (mode >> 4) & 7u;
