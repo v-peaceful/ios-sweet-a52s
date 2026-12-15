@@ -1,0 +1,162 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -76,6 +76,12 @@
+ #define GCC_DDRSS_GPU_AXI	0x71154u	/* gcc_ddrss_gpu_axi_clk, DT id 18 */
+ #define GCC_GPU_IREF_EN		0x8c014u	/* gcc_gpu_iref_en, DT id 34 */
+ #define GCC_GPU_GPLL0_VOTE	0x52000u	/* bit 15: src (id 32), bit 16: div (id 33) */
++/* GCC GPLL0 (gcc-yupik.c gcc_gpll0: offset 0x0, LUCID regs; clk-alpha-pll.c) */
++#define GCC_GPLL0_MODE		0x00000u	/* PLL_MODE: bit0 OUTCTRL, bit20 VOTE_FSM_ENA, bit30 ACTIVE, bit31 LOCK */
++#define GCC_GPLL0_L_VAL		0x00004u
++#define GCC_GPLL0_USER_CTL	0x0000cu	/* bits 2:0 PLL_OUT_MASK */
++#define GCC_GPLL0_OPMODE	0x00038u	/* bit0 PLL_OPMODE_RUN */
++#define GCC_GPLL0_ENABLE	0x52010u	/* gcc_gpll0.clkr.enable_reg, mask BIT(0) */
+ 
+ /* ---- GPUCC (gpucc-yupik.c) -------------------------------------------- */
+ #define GPUCC_CX_GDSCR		0x0106cu	/* DT qcom,gdsc@3d9106c "gpu_cx_gdsc" */
+@@ -90,6 +96,7 @@
+ #define GPUCC_GMU_CLK_SRC	0x01120u	/* gpu_cc_gmu_clk_src, cmd_rcgr */
+ #define GPUCC_HUB_CLK_SRC	0x0117cu	/* gpu_cc_hub_clk_src, cmd_rcgr */
+ #define GPUCC_HUB_AHB_DIV	0x011c0u	/* gpu_cc_hub_ahb_div_clk_src (RO divider) */
++#define GPUCC_HUB_CX_INT_DIV	0x011bc	/* gpu_cc_hub_cx_int_div_clk_src (RO divider) */
+ 
+ /*
+  * ---- GMU (a6xx_reg.h) -------------------------------------------------
+@@ -230,6 +237,80 @@
+ }
+ 
+ /* Level 2: open the gate in front of the GPUCC register block. */
++static void
++gpu_print_gpll0(const char *tag)
++{
++	vm_offset_t gcc = gpu_map_gcc();
++	uint32_t mode, l, uctl, opmode, enc;
++
++	if (gcc == 0) {
++		return;
++	}
++	mode = gpu_rd(gcc, GCC_GPLL0_MODE);
++	l = gpu_rd(gcc, GCC_GPLL0_L_VAL);
++	uctl = gpu_rd(gcc, GCC_GPLL0_USER_CTL);
++	opmode = gpu_rd(gcc, GCC_GPLL0_OPMODE);
++	enc = gpu_rd(gcc, GCC_GPLL0_ENABLE);
++	printf("SWEET GPU: gpll0 %s: mode 0x%08x (out=%u lock=%u fsmena=%u) opmode 0x%08x (run=%u) user_ctl 0x%08x l=0x%08x ctrl 0x%08x (en=%u)\n",
++	    tag, mode, mode & 1u, (mode >> 31) & 1u, (mode >> 20) & 1u,
++	    opmode, opmode & 1u, uctl, l, enc, enc & 1u);
++}
++
++static void
++gpu_enable_gpll0_if_needed(void)
++{
++	vm_offset_t gcc = gpu_map_gcc();
++	uint32_t mode, opmode, uctl, enc, v, m;
++	int i;
++
++	if (gcc == 0) {
++		return;
++	}
++	mode = gpu_rd(gcc, GCC_GPLL0_MODE);
++	opmode = gpu_rd(gcc, GCC_GPLL0_OPMODE);
++	uctl = gpu_rd(gcc, GCC_GPLL0_USER_CTL);
++	enc = gpu_rd(gcc, GCC_GPLL0_ENABLE);
++	if ((mode & 1u) && (opmode & 1u)) {
++		printf("SWEET GPU: gpll0 already running (mode 0x%08x opmode 0x%08x); no writes\n",
++		    mode, opmode);
++		return;
++	}
++	if (mode & (1u << 20)) {
++		printf("SWEET GPU: gpll0 is in FSM mode; voting enable bit at GCC+0x%05x\n",
++		    GCC_GPLL0_ENABLE);
++		v = enc | 1u;
++		gpu_wr(gcc, GCC_GPLL0_ENABLE, v);
++		for (i = 0; i < 1000; i++) {
++			m = gpu_rd(gcc, GCC_GPLL0_MODE);
++			if (m & (1u << 30)) {
++				break;
++			}
++			delay(100);
++		}
++		printf("SWEET GPU: gpll0 fsm ctrl 0x%08x -> 0x%08x mode 0x%08x (active=%u)\n",
++		    enc, gpu_rd(gcc, GCC_GPLL0_ENABLE), m, (m >> 30) & 1u);
++		return;
++	}
++	printf("SWEET GPU: gpll0 is not running; enabling with the LUCID sequence (writes)\n");
++	gpu_wr(gcc, GCC_GPLL0_OPMODE, 1u);
++	m = mode;
++	for (i = 0; i < 1000; i++) {
++		m = gpu_rd(gcc, GCC_GPLL0_MODE);
++		if (m & (1u << 31)) {
++			break;
++		}
++		delay(100);
++	}
++	delay(1000);
++	gpu_wr(gcc, GCC_GPLL0_USER_CTL, uctl | 0x7u);
++	gpu_wr(gcc, GCC_GPLL0_MODE, m | 1u);
++	delay(1000);
++	v = gpu_rd(gcc, GCC_GPLL0_MODE);
++	printf("SWEET GPU: gpll0 enabled: opmode 0x%08x user_ctl 0x%08x -> 0x%08x mode 0x%08x (lock=%u out=%u)\n",
++	    gpu_rd(gcc, GCC_GPLL0_OPMODE), uctl, gpu_rd(gcc, GCC_GPLL0_USER_CTL),
++	    v, (v >> 31) & 1u, v & 1u);
++}
++
+ static bool
+ gpu_enable_cfg_ahb(void)
+ {
+@@ -461,6 +542,9 @@
+ 	}
+ 	printf("SWEET GPU: level 4 clock 4: maps done at t=%llu; branches in 3 s\n",
+ 	    (unsigned long long)mach_absolute_time());
++	printf("SWEET GPU: level 4 clock 4: hub_ahb_div +0x%05x = 0x%08x, hub_cx_int_div +0x%05x = 0x%08x\n",
++	    GPUCC_HUB_AHB_DIV, gpu_rd(cc, GPUCC_HUB_AHB_DIV),
++	    GPUCC_HUB_CX_INT_DIV, gpu_rd(cc, GPUCC_HUB_CX_INT_DIV));
+ 	delay(3000000);
+ 	for (unsigned i = 0; i < sizeof(gcc_clks) / sizeof(gcc_clks[0]); i++) {
+ 		uint32_t v, rb;
+@@ -473,6 +557,7 @@
+ 		    gcc_clks[i].name, v, v | CBCR_ENABLE);
+ 		delay(3000000);
+ 		gpu_wr(gcc, gcc_clks[i].off, v | CBCR_ENABLE);
++		delay(1000);
+ 		rb = gpu_rd(gcc, gcc_clks[i].off);
+ 		gpu_print_cbcr("gcc", gcc_clks[i].name, gcc_clks[i].off, rb);
+ 		all &= (rb & CBCR_ENABLE) != 0;
+@@ -488,6 +573,7 @@
+ 		    cc_clks[i].name, v, v | CBCR_ENABLE);
+ 		delay(3000000);
+ 		gpu_wr(cc, cc_clks[i].off, v | CBCR_ENABLE);
++		delay(1000);
+ 		rb = gpu_rd(cc, cc_clks[i].off);
+ 		gpu_print_cbcr("gpucc", cc_clks[i].name, cc_clks[i].off, rb);
+ 		all &= (rb & CBCR_ENABLE) != 0;
+@@ -535,6 +621,7 @@
+ {
+ 	uint32_t level = 0;
+ 	uint32_t clocklevel = 4;
++	uint32_t pllen = 0;
+ 
+ 	PE_parse_boot_argn("sweetgpu", &level, sizeof(level));
+ 	if (level == 0) {
+@@ -544,6 +631,7 @@
+ 	if (clocklevel > 4) {
+ 		clocklevel = 4;
+ 	}
++	PE_parse_boot_argn("sweetgpupll", &pllen, sizeof(pllen));
+ 	printf("SWEET GPU: probe level %u clock level %u, Adreno 642L, chip id 0x%08x (device tree)\n",
+ 	    level, clocklevel, GPU_CHIPID_DT);
+ 
+@@ -581,6 +669,14 @@
+ 	if (clocklevel == 0) {
+ 		printf("SWEET GPU: level 4 clock level 0: CX island only; stopping\n");
+ 		return;
++	}
++	gpu_print_gpll0("before clock 1");
++	if (pllen) {
++		printf("SWEET GPU: level 4: sweetgpupll=1, enabling GPLL0 if needed (3 s)\n");
++		delay(3000000);
++		gpu_enable_gpll0_if_needed();
++		gpu_print_gpll0("after sweetgpupll");
++		delay(3000000);
+ 	}
+ 	printf("SWEET GPU: level 4 clock 1/4: about to set the GPU GPLL0 votes at GCC+0x%05x (3 s)\n",
+ 	    GCC_GPU_GPLL0_VOTE);
