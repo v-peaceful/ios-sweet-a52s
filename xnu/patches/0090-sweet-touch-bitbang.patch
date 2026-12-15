@@ -1,0 +1,1592 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -1,9 +1,16 @@
+ /*
+- * SWEET SE7 FIFO I2C / GT9896 Yellowstone / Focaltech 54:52 bring-up.
+- * Call once after the scheduler is running; all work runs on one thread.
+- * Requires ABL-loaded GENI I2C firmware; votes L11C through sweet_rpmh.c.
+- * No firmware/config upload or direct PMIC writes. Only IC data write:
+- * zero to GT9896's event status after reading a report. See touch2/report.md.
++ * SWEET A52s touch: STM FTS5CU56A on TLMM gpio52/53, I2C address 0x49.
++ *
++ * 2026-12-15: the QUPv3 SE13 GENI block on SM7325 is GSI-only
++ * (GENI_IF_FIFO_DISABLE_RO, register 0x64, reads 1; Samsung's
++ * i2c-msm-geni.c switches to GSI_DMA for nonzero).  The earlier FIFO path
++ * could never see DONE/NACK.  This driver therefore bit-bangs standard-mode
++ * I2C on the two TLMM pins (function 0, open-drain, pull-up) and speaks the
++ * register protocol of Samsung's sec_input/stm driver (the driver that works
++ * on this phone under TWRP/Linux): 16-byte events, READ_ONE_EVENT 0x60,
++ * READ_ALL_EVENT 0x61, CLEAR_ALL_EVENT 0x62, READ_DEVICE_ID 0x22,
++ * READ_PANEL_INFO 0x23, READ_FW_VERSION 0x24, FORCE_CALIBRATION 0x13,
++ * SCAN_MODE 0xa0, SENSE_ON 0x10, register access 0xfa.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -22,78 +29,51 @@
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ void sweet_touch_init(void);
+ 
+-/* A52s: QUPv3 SE13, DT /soc/i2c@a94000, alias qupv3_se13_i2c.
+- * (Upstream's Redmi Note 10 Pro used SE7 at 0x00a84000.) */
+-#define TOUCH_SE_PA      0x00a94000u
+-#define TOUCH_GCC_PA     0x00100000u
+-/* SM7325 TLMM: DT /soc/pinctrl@f000000, GPIO n control at base + 0x1000*n
+- * (pinctrl-yupik.c: REG_BASE 0x100000 + 0x0f000000). */
++/* SM7325 TLMM: DT /soc/pinctrl@f000000; pinctrl-yupik REG_BASE 0x100000,
++ * gpio n control at REG_BASE + 0x1000*n, IO register at +4. */
+ #define TOUCH_TLMM_PA    0x0f100000u
+-/* SM7325 GCC (gcc-yupik.c): SE13 = QUPv3 wrapper 1 S5.
+- * Branch vote register GCC+0x52008: bit 20 wrap1 M-AHB, bit 21 wrap1 S-AHB,
+- * bit 27 wrap1 S5.  Status (CBCR): 0x18004, 0x18008, 0x185fc.
+- * Source gcc_qupv3_wrap1_s5_clk_src: CMD_RCGR 0x18600, CFG_RCGR 0x18604,
+- * M 0x18608, N 0x1860c, D 0x18610. */
+-#define GCC_WRAP1_VOTE   0x52008u
+-#define GCC_WRAP1_M_AHB  0x18004u
+-#define GCC_WRAP1_S_AHB  0x18008u
+-#define GCC_WRAP1_S5     0x185fcu
+-#define GCC_S5_CMD_RCGR  0x18600u
+-#define GCC_S5_CFG_RCGR  0x18604u
+-#define GCC_S5_M         0x18608u
+-#define GCC_S5_N         0x1860cu
+-#define GCC_S5_D         0x18610u
++#define TOUCH_TLMM_SIZE  0x5b000u
++#define TOUCH_GPIO52     52u
++#define TOUCH_GPIO53     53u
+ #define TOUCH_GPIO_CFG(n) ((uint32_t)(n) * 0x1000u)
+ #define TOUCH_GPIO_IO(n)  (TOUCH_GPIO_CFG(n) + 4u)
+-#define TOUCH_MAX        10u
+-#define TOUCH_GOODIX     1
+-#define TOUCH_FTS        2
+-/* GT9896 is Yellowstone in Xiaomi sweet-r-oss, not the Berlin protocol. */
+-#define GOODIX_PID_REG   0x4022u
+-#define GOODIX_EVENT_REG 0x4180u
+-#define GOODIX_HEAD_LEN  8u
+-#define GOODIX_POINT_LEN 8u
+-
+-#define SE_STATUS       0x040u
+-#define SE_MCLK         0x048u
+-#define SE_FW           0x068u
+-#define SE_CLK_SEL      0x07cu
+-#define SE_DMA          0x258u
+-#define SE_TX_LEN       0x26cu
+-#define SE_RX_LEN       0x270u
+-#define SE_SCL          0x278u
+-#define SE_CMD          0x600u
+-#define SE_CTRL         0x604u
+-#define SE_IRQ          0x610u
+-#define SE_IRQ_EN       0x614u
+-#define SE_IRQ_CLR      0x618u
+-#define SE_TX           0x700u
+-#define SE_RX           0x780u
+-#define SE_TX_COUNT     0x800u
+-#define SE_RX_COUNT     0x804u
+-#define SE_HW_TX        0xe24u
+-#define SE_HW_RX        0xe28u
+-#define SE_TX_WM        0x80cu
+-#define SE_RX_WM_IRQ    (1u << 26)
+-#define SE_RX_LAST      (1u << 27)
+-#define SE_TX_WM_IRQ    (1u << 30)
+-#define SE_DONE         (1u << 0)
+-#define SE_NACK         (1u << 10)
+-#define SE_ERRORS       (0x3eu | (1u << 9) | (1u << 10) | (1u << 12) | \
+-                         (1u << 13) | (3u << 24) | (3u << 28))
+-#define SE_EVENTS       (SE_DONE | SE_ERRORS | SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ)
+-/* geni_se_config_packing(8, 4, true, true, true): start bits 7/15/23/31,
+- * MSB-to-LSB, length 8, STOP only on vector 3. FIFO bytes remain LSB first. */
+-#define SE_PACK0        0x0007f8feu
+-#define SE_PACK1        0x000ffefeu
++/* pinctrl-yupik: mux_bit 2, pull_bit 0, drv_bit 6, oe_bit 9,
++ * in_bit 0, out_bit 1. */
++#define GPIO_CTL_FIELDS  0x3ffu
++#define GPIO_OE          (1u << 9)
++#define GPIO_OUT         (1u << 1)
++#define GPIO_IN          (1u << 0)
++
++#define STM_ADDR         0x49u
++#define STM_READ_DEVICE_ID   0x22u
++#define STM_READ_PANEL_INFO  0x23u
++#define STM_READ_FW_VERSION  0x24u
++#define STM_CMD_SENSE_ON     0x10u
++#define STM_CMD_FORCE_CAL    0x13u
++#define STM_CMD_SET_TOUCH    0x30u
++#define STM_READ_ONE_EVENT   0x60u
++#define STM_READ_ALL_EVENT   0x61u
++#define STM_CLEAR_ALL_EVENT  0x62u
++#define STM_CMD_SCAN_MODE    0xa0u
++#define STM_CMD_REG_WR       0xfau
++#define STM_CMD_REG_RD       0xfau
++#define STM_EVENT_SIZE       16u
++#define STM_MAX_EVENTS       32u
++#define STM_MAX              10u
++#define STM_TOUCHTYPE_DEFAULT 0x61u /* touch | palm | wet */
++
++/* Half-bit delay.  Each bit is delay + several MMIO accesses with
++ * barriers, so the real SCL rate is well under the 100 kHz 0x278 value and
++ * there is plenty of rise-time margin with the internal pull-ups. */
++#define BB_DLY           4
+ 
+ static struct {
+-	vm_offset_t se, gcc, gpio;
+-	bool started, dead, probing;
+-	int kind, irq_hint;
+-	uint32_t irq_status, irq_last, active;
+-	unsigned sent, got;
+-	int x[TOUCH_MAX], y[TOUCH_MAX];
++	vm_offset_t gpio;
++	unsigned scl, sda;
++	bool started;
++	int stage;
++	int x[STM_MAX], y[STM_MAX];
++	uint32_t down;
+ } st;
+ static int touch_sleep_chan;
+ 
+@@ -122,658 +102,597 @@
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
+-static bool
+-touch_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
+-{
+-	for (unsigned i = 0; i < 5000; ++i) {
+-		if (!(touch_rd(base, off) & mask)) {
+-			return true;
+-		}
+-		delay(1);
+-	}
+-	return false;
+-}
++/* ---- TLMM open-drain GPIO I2C ------------------------------------------ */
+ 
+ static void
+-touch_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out, bool high)
++gpio_input_pullup(unsigned pin)
+ {
+ 	uint32_t off = TOUCH_GPIO_CFG(pin);
++	uint32_t io = touch_rd(st.gpio, TOUCH_GPIO_IO(pin));
+ 	uint32_t cfg = touch_rd(st.gpio, off);
+-	if (out) {
+-		/* Set the desired latch before enabling output (reset is active low). */
+-		touch_wr(st.gpio, TOUCH_GPIO_IO(pin),
+-		    (touch_rd(st.gpio, TOUCH_GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
+-	}
+-	cfg &= ~0x3ffu;
+-	cfg |= (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u);
++
++	/* Output latch low while still an input: no glitch before OE is used. */
++	if (io & GPIO_OUT) {
++		touch_wr(st.gpio, TOUCH_GPIO_IO(pin), io & ~GPIO_OUT);
++	}
++	/* mux 0 = gpio, pull 3 = up, oe 0 = input; keep drive = 0. */
++	cfg &= ~GPIO_CTL_FIELDS;
++	cfg |= 3u;
+ 	touch_wr(st.gpio, off, cfg);
+ }
+ 
+-static bool
+-touch_clk_running(uint32_t v)
++static void
++bb_release(unsigned pin)
+ {
+-	return (v & 0x80000000u) == 0;
+-}
++	uint32_t off = TOUCH_GPIO_CFG(pin);
++	uint32_t cfg = touch_rd(st.gpio, off);
+ 
+-static bool
+-touch_rcg_running(void)
+-{
+-	return (touch_rd(st.gcc, GCC_S5_CMD_RCGR) & 0x80000000u) == 0;
+-}
+-
+-static bool
+-touch_ahb_running(uint32_t v)
+-{
+-	/* gcc-yupik sets hwcg_reg/hwcg_bit 1 for both wrapper AHB branches. */
+-	return touch_clk_running(v) || (v & 0x2u) != 0;
+-}
+-
+-static bool
+-touch_pins(void)
+-{
+-	uint32_t a = touch_rd(st.gpio, TOUCH_GPIO_CFG(52));
+-	uint32_t b = touch_rd(st.gpio, TOUCH_GPIO_CFG(53));
+-	printf("SWEET TOUCH: tlmm gpio52=%#x gpio53=%#x\n", a, b);
+-	/* pinctrl-yupik gpio52/53: function 1 (qup15), pull-up, 2 mA, input. */
+-	touch_gpio(52, 1, 3, 0, false, false);
+-	touch_gpio(53, 1, 3, 0, false, false);
+-	a = touch_rd(st.gpio, TOUCH_GPIO_CFG(52));
+-	b = touch_rd(st.gpio, TOUCH_GPIO_CFG(53));
+-	printf("SWEET TOUCH: tlmm gpio52=%#x gpio53=%#x (qup15)\n", a, b);
+-	return ((a >> 2) & 0xfu) == 1u && ((b >> 2) & 0xfu) == 1u;
+-}
+-
+-static bool
+-touch_clocks(void)
+-{
+-	uint32_t vote0 = touch_rd(st.gcc, GCC_WRAP1_VOTE);
+-	uint32_t m0 = touch_rd(st.gcc, GCC_WRAP1_M_AHB);
+-	uint32_t s0 = touch_rd(st.gcc, GCC_WRAP1_S_AHB);
+-	uint32_t c0 = touch_rd(st.gcc, GCC_WRAP1_S5);
+-	printf("SWEET TOUCH: gcc wrap1 vote=%#x m_ahb=%#x s_ahb=%#x s5=%#x rcg=%#x/%#x\n",
+-	    vote0, m0, s0, c0, touch_rd(st.gcc, GCC_S5_CMD_RCGR),
+-	    touch_rd(st.gcc, GCC_S5_CFG_RCGR));
+-	uint32_t want = vote0 | (1u << 20) | (1u << 21) | (1u << 27);
+-	if (want != vote0) {
+-		printf("SWEET TOUCH: gcc wrap1 vote write %#x -> %#x\n", vote0, want);
+-		touch_wr(st.gcc, GCC_WRAP1_VOTE, want);
+-	}
+-	bool ok = false;
+-	for (unsigned i = 0; i < 200; ++i) {
+-		if (touch_rcg_running() &&
+-		    touch_ahb_running(touch_rd(st.gcc, GCC_WRAP1_M_AHB)) &&
+-		    touch_ahb_running(touch_rd(st.gcc, GCC_WRAP1_S_AHB)) &&
+-		    touch_clk_running(touch_rd(st.gcc, GCC_WRAP1_S5))) {
+-			ok = true;
+-			break;
+-		}
+-		delay(1);
+-	}
+-	if (!ok) {
+-		uint32_t cmd = touch_rd(st.gcc, GCC_S5_CMD_RCGR);
+-		uint32_t cfg = touch_rd(st.gcc, GCC_S5_CFG_RCGR);
+-		printf("SWEET TOUCH: gcc se13 still halted; rcg cmd=%#x cfg=%#x, setting 19.2 MHz CXO\n",
+-		    cmd, cfg);
+-		touch_wr(st.gcc, GCC_S5_CMD_RCGR, cmd | 0x2u); /* CMD_ROOT_EN */
+-		touch_wr(st.gcc, GCC_S5_CFG_RCGR,
+-		    (cfg & ~(0x1fu | (7u << 8) | (3u << 12) | (1u << 20))) | 0x1u);
+-		touch_wr(st.gcc, GCC_S5_M, 0);
+-		touch_wr(st.gcc, GCC_S5_N, 0);
+-		touch_wr(st.gcc, GCC_S5_D, 0);
+-		touch_wr(st.gcc, GCC_S5_CMD_RCGR,
+-		    touch_rd(st.gcc, GCC_S5_CMD_RCGR) | 0x1u); /* CMD_UPDATE */
+-		bool upd = false;
+-		for (unsigned i = 0; i < 500; ++i) {
+-			if ((touch_rd(st.gcc, GCC_S5_CMD_RCGR) & 0x1u) == 0) {
+-				upd = true;
+-				break;
+-			}
+-			delay(1);
+-		}
+-		touch_wr(st.gcc, GCC_S5_CMD_RCGR,
+-		    touch_rd(st.gcc, GCC_S5_CMD_RCGR) & ~0x2u);
+-		printf("SWEET TOUCH: gcc se13 rcg update=%d cmd=%#x cfg=%#x\n",
+-		    upd ? 1 : 0, touch_rd(st.gcc, GCC_S5_CMD_RCGR),
+-		    touch_rd(st.gcc, GCC_S5_CFG_RCGR));
+-		for (unsigned i = 0; i < 200; ++i) {
+-			if (touch_rcg_running() &&
+-			    touch_ahb_running(touch_rd(st.gcc, GCC_WRAP1_M_AHB)) &&
+-			    touch_ahb_running(touch_rd(st.gcc, GCC_WRAP1_S_AHB)) &&
+-			    touch_clk_running(touch_rd(st.gcc, GCC_WRAP1_S5))) {
+-				ok = true;
+-				break;
+-			}
+-			delay(1);
+-		}
+-	}
+-	printf("SWEET TOUCH: gcc final vote=%#x m_ahb=%#x s_ahb=%#x s5=%#x rcg=%#x/%#x ok=%d\n",
+-	    touch_rd(st.gcc, GCC_WRAP1_VOTE), touch_rd(st.gcc, GCC_WRAP1_M_AHB),
+-	    touch_rd(st.gcc, GCC_WRAP1_S_AHB), touch_rd(st.gcc, GCC_WRAP1_S5),
+-	    touch_rd(st.gcc, GCC_S5_CMD_RCGR), touch_rd(st.gcc, GCC_S5_CFG_RCGR),
+-	    ok ? 1 : 0);
+-	if (!ok) {
+-		printf("SWEET TOUCH: SE13 clocks not running; stopping before SE13 access\n");
+-		return false;
++	if (cfg & GPIO_OE) {
++		touch_wr(st.gpio, off, cfg & ~GPIO_OE);
+ 	}
+-	return true;
+ }
+ 
+-/* Called only for a transfer started by this driver, including a stretched TX. */
+ static void
+-touch_abort(void)
++bb_low(unsigned pin)
+ {
+-	touch_wr(st.se, SE_CTRL, 2); /* abort M command, release held bus */
+-	bool done = false;
+-	for (unsigned i = 0; i < 5000; ++i) {
+-		if (touch_rd(st.se, SE_IRQ) & (1u << 5)) {
+-			done = true;
+-			break;
+-		}
+-		delay(1);
+-	}
+-	if (!done || !touch_wait_clear(st.se, SE_STATUS, 1u)) {
+-		st.dead = true;
+-		printf("SWEET TOUCH: abort failed status=%#x irq=%#x; stopping\n",
+-		    touch_rd(st.se, SE_STATUS), touch_rd(st.se, SE_IRQ));
+-	}
+-	/* Bound drain even if the hardware reports an impossible FIFO count. */
+-	for (unsigned i = 0; i < 64 && (touch_rd(st.se, SE_RX_COUNT) & 0x1ffffffu); ++i) {
+-		(void)touch_rd(st.se, SE_RX);
++	uint32_t ioff = TOUCH_GPIO_IO(pin);
++	uint32_t io = touch_rd(st.gpio, ioff);
++	uint32_t off = TOUCH_GPIO_CFG(pin);
++	uint32_t cfg = touch_rd(st.gpio, off);
++
++	if (io & GPIO_OUT) {
++		touch_wr(st.gpio, ioff, io & ~GPIO_OUT);
+ 	}
+-	touch_wr(st.se, SE_IRQ_CLR, 0xffffffffu);
+-	if (touch_rd(st.se, SE_TX_COUNT) & 0xfffffffu) {
+-		st.dead = true;
+-		printf("SWEET TOUCH: TX FIFO not empty after abort; stopping\n");
++	if (!(cfg & GPIO_OE)) {
++		touch_wr(st.gpio, off, cfg | GPIO_OE);
+ 	}
+ }
+ 
+-/* Keep all observed bits for diagnostics, even if a watermark was cleared. */
+-static uint32_t
+-touch_irq(void)
++static int
++bb_level(unsigned pin)
+ {
+-	st.irq_last = touch_rd(st.se, SE_IRQ);
+-	st.irq_status |= st.irq_last;
+-	return st.irq_last;
++	return (touch_rd(st.gpio, TOUCH_GPIO_IO(pin)) & GPIO_IN) ? 1 : 0;
+ }
+ 
+-/* One Linux-style FIFO message. TX is at most 3 bytes; RX at most 90. */
+ static int
+-touch_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
+-    unsigned nr, bool stretch)
++bb_bus_prepare(void)
+ {
+-	if (st.dead || nt > 3 || nr > 90 || (nt && nr) || (!nt && !nr)) {
+-		return EIO;
+-	}
+-	if (!touch_wait_clear(st.se, SE_STATUS, 1u)) {
+-		st.dead = true; /* no other SE7 owner is supported */
+-		return EBUSY;
++	bb_release(st.scl);
++	bb_release(st.sda);
++	delay(50);
++	if (bb_level(st.scl) && bb_level(st.sda)) {
++		return 0;
++	}
++	/* Free a slave that holds SDA low: up to nine SCL pulses. */
++	for (unsigned i = 0; i < 9 && !(bb_level(st.scl) && bb_level(st.sda)); ++i) {
++		bb_low(st.scl);
++		delay(BB_DLY);
++		bb_release(st.scl);
++		delay(BB_DLY * 2u);
++	}
++	delay(50);
++	if (bb_level(st.scl) && bb_level(st.sda)) {
++		return 0;
+ 	}
+-	touch_wr(st.se, SE_IRQ_CLR, 0xffffffffu);
+-	touch_wr(st.se, SE_TX_WM, nt ? 1u : 0u);
+-	touch_wr(st.se, nr ? SE_RX_LEN : SE_TX_LEN, nr ? nr : nt);
+-	touch_wr(st.se, SE_CMD, ((nr ? 2u : 1u) << 27) |
+-	    ((uint32_t)addr << 9) | (stretch ? 4u : 0u));
+-	int err = ETIMEDOUT;
+-	for (unsigned i = 0; i < 20000; ++i) {
+-		uint32_t irq = touch_irq();
+-		if (irq & SE_ERRORS) {
+-			err = (irq & SE_NACK) ? ENXIO : EIO;
+-			/* A completed NACK is normal during address probing. Aborting an
+-			 * idle sequencer may never produce ABORT_DONE. Wait for completion
+-			 * and leave a clean idle engine available for the other IC. */
+-			for (unsigned j = 0; j < 5000 && !(irq & SE_DONE); ++j) {
+-				delay(1);
+-				irq = touch_irq();
+-			}
+-			if ((irq & SE_DONE) && !(touch_rd(st.se, SE_STATUS) & 1u) &&
+-			    !(touch_rd(st.se, SE_TX_COUNT) & 0xfffffffu) &&
+-			    !(touch_rd(st.se, SE_RX_COUNT) & 0x1ffffffu)) {
+-				touch_wr(st.se, SE_IRQ_CLR, irq);
+-				return err;
+-			}
+-			break;
+-		}
+-		if (nt && !st.sent && (irq & SE_TX_WM_IRQ)) {
+-			uint32_t word = 0;
+-			for (unsigned j = 0; j < nt; ++j) {
+-				word |= (uint32_t)tx[j] << (8u * j);
+-			}
+-			touch_wr(st.se, SE_TX, word);
+-			st.sent = nt;
+-			touch_wr(st.se, SE_TX_WM, 0);
+-		}
+-		uint32_t count = touch_rd(st.se, SE_RX_COUNT) & 0x1ffffffu;
+-		if (count > 64 || count > (nr - st.got + 3u) / 4u) {
+-			err = EIO;
+-			break;
+-		}
+-		while (count--) {
+-			uint32_t word = touch_rd(st.se, SE_RX);
+-			for (unsigned j = 0; j < 4 && st.got < nr; ++j) {
+-				rx[st.got++] = (uint8_t)(word >> (8u * j));
+-			}
+-		}
+-		/* DONE is checked after draining RX, so final short words aren't lost. */
+-		if (irq & SE_DONE) {
+-			/* Re-sample after the final drain; a late error must beat DONE. */
+-			irq = touch_irq();
+-			if (irq & SE_ERRORS) {
+-				continue;
+-			}
+-			touch_wr(st.se, SE_IRQ_CLR, irq);
+-			if (st.got == nr && st.sent == nt) {
+-				return 0;
+-			}
+-			err = EIO;
+-			break;
++	st.stage = -1;
++	return EBUSY;
++}
++
++static int
++bb_scl_high(void)
++{
++	bb_release(st.scl);
++	for (unsigned i = 0; i < 4000; ++i) {
++		if (bb_level(st.scl)) {
++			delay(BB_DLY);
++			return 0;
+ 		}
+-		/* Preserve DONE/errors if they arrive during this iteration. */
+-		touch_wr(st.se, SE_IRQ_CLR, irq & (SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ));
+ 		delay(1);
+ 	}
+-	touch_abort();
+-	return err;
++	return ETIMEDOUT;
+ }
+ 
+ static int
+-touch_msg(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
+-    unsigned nr, bool stretch)
++bb_start(void)
+ {
+-	st.irq_status = st.irq_last = 0;
+-	st.sent = st.got = 0;
+-	int err = touch_msg_run(addr, tx, nt, rx, nr, stretch);
+-	if (st.probing) {
+-		printf("SWEET TOUCH: probe xfer addr=%#x %s len=%u stretch=%u err=%d irq=%#x seen=%#x tx=%u rx=%u status=%#x\n",
+-		    addr, nr ? "read" : "write", nr ? nr : nt, stretch ? 1u : 0u,
+-		    err, st.irq_last, st.irq_status, st.sent, st.got,
+-		    touch_rd(st.se, SE_STATUS));
++	bb_release(st.sda);
++	bb_release(st.scl);
++	delay(BB_DLY);
++	if (!bb_level(st.scl) || !bb_level(st.sda)) {
++		st.stage = 1;
++		return EBUSY;
+ 	}
+-	return err;
++	bb_low(st.sda);
++	delay(BB_DLY);
++	if (!bb_level(st.scl)) {
++		bb_release(st.sda);
++		st.stage = 1;
++		return EBUSY;
++	}
++	bb_low(st.scl);
++	delay(BB_DLY);
++	return 0;
+ }
+ 
+ static int
+-touch_read(uint8_t addr, uint16_t reg, bool wide, uint8_t *buf, unsigned len)
++bb_restart(void)
+ {
+-	uint8_t ptr[2] = {(uint8_t)(reg >> 8), (uint8_t)reg};
+-	int err = touch_msg(addr, wide ? ptr : ptr + 1, wide ? 2u : 1u,
+-	    NULL, 0, true);
+-	if (err) {
+-		return err;
+-	}
+-	/* STOP_STRETCH on the pointer write retains the bus for a repeated START. */
+-	return touch_msg(addr, NULL, 0, buf, len, false);
++	bb_release(st.sda);
++	delay(BB_DLY);
++	if (bb_scl_high()) {
++		st.stage = 10;
++		return ETIMEDOUT;
++	}
++	bb_low(st.sda);
++	delay(BB_DLY);
++	bb_low(st.scl);
++	delay(BB_DLY);
++	return 0;
+ }
+ 
+-static int
+-touch_goodix_ack(void)
++static void
++bb_stop(void)
+ {
+-	const uint8_t ack[3] = {GOODIX_EVENT_REG >> 8, GOODIX_EVENT_REG & 0xffu, 0};
+-	return touch_msg(0x5d, ack, sizeof(ack), NULL, 0, false);
++	bb_low(st.sda);
++	delay(BB_DLY);
++	bb_release(st.scl);
++	for (unsigned i = 0; i < 4000 && !bb_level(st.scl); ++i) {
++		delay(1);
++	}
++	delay(BB_DLY);
++	bb_release(st.sda);
++	delay(BB_DLY);
+ }
+ 
+-/* Raw read only: 0x8240 is the vendor's generic/older VERSION candidate,
+- * not a second accepted GT9896 identity. Never try a four-byte Berlin pointer:
+- * on this 16-bit IC the extra bytes would be register data writes. */
+ static int
+-touch_probe_info(uint16_t reg, uint8_t *buf)
++bb_wbit(int bit)
+ {
+-	memset(buf, 0xa5, 32);
+-	int err = touch_read(0x5d, reg, true, buf, 32);
+-	printf("SWEET TOUCH: probe info reg=%#x len=32 err=%d irq=%#x seen=%#x\n",
+-	    reg, err, st.irq_last, st.irq_status);
+-	if (!err) {
+-		for (unsigned off = 0; off < 32; off += 16) {
+-			char line[49];
+-			for (unsigned j = 0; j < 16; ++j) {
+-				(void)snprintf(line + j * 3u, 4, "%02x ", buf[off + j]);
+-			}
+-			printf("SWEET TOUCH: probe raw %#x: %s\n", reg + off, line);
+-		}
++	if (bit) {
++		bb_release(st.sda);
++	} else {
++		bb_low(st.sda);
++	}
++	delay(BB_DLY);
++	if (bb_scl_high()) {
++		st.stage = 2;
++		return ETIMEDOUT;
+ 	}
+-	return err;
++	bb_low(st.scl);
++	delay(BB_DLY);
++	return 0;
+ }
+ 
+-static unsigned
+-touch_be16(const uint8_t *p)
++static int
++bb_rbit(int *out)
+ {
+-	return ((unsigned)p[0] << 8) | p[1];
++	bb_release(st.sda);
++	delay(BB_DLY);
++	if (bb_scl_high()) {
++		st.stage = 12;
++		return ETIMEDOUT;
++	}
++	*out = bb_level(st.sda);
++	delay(BB_DLY);
++	bb_low(st.scl);
++	delay(BB_DLY);
++	return 0;
+ }
+ 
+-static bool
+-touch_checksum(const uint8_t *buf, unsigned len)
++/* Returns 0 on ACK, ENXIO on NACK, other errno on line timeout. */
++static int
++bb_wbyte(uint8_t b)
+ {
+-	if (len < 2) {
+-		return false;
+-	}
+-	unsigned sum = 0;
+-	for (unsigned i = 0; i + 2 < len; ++i) {
+-		sum += buf[i];
+-	}
+-	return (sum & 0xffffu) == touch_be16(buf + len - 2);
++	for (int i = 7; i >= 0; --i) {
++		int e = bb_wbit((b >> i) & 1);
++		if (e) {
++			return e;
++		}
++	}
++	bb_release(st.sda);
++	delay(BB_DLY);
++	if (bb_scl_high()) {
++		st.stage = 2;
++		return ETIMEDOUT;
++	}
++	int ack = (bb_level(st.sda) == 0);
++	delay(BB_DLY);
++	bb_low(st.scl);
++	delay(BB_DLY);
++	return ack ? 0 : ENXIO;
+ }
+ 
+-static void
+-touch_report(uint32_t mask, const int *x, const int *y)
++static int
++bb_rbyte(int send_ack, uint8_t *out)
+ {
+-	for (unsigned id = 0; id < TOUCH_MAX; ++id) {
+-		uint32_t bit = 1u << id;
+-		if (mask & bit) {
+-			if (!(st.active & bit) || x[id] != st.x[id] || y[id] != st.y[id]) {
+-				sweet_hid_touch((int)id, 1, x[id], y[id]);
+-			}
+-			st.x[id] = x[id];
+-			st.y[id] = y[id];
+-		} else if (st.active & bit) {
+-			sweet_hid_touch((int)id, 0, st.x[id], st.y[id]);
+-		}
+-	}
+-	st.active = mask;
++	uint8_t v = 0;
++
++	for (int i = 0; i < 8; ++i) {
++		int bit = 0;
++		int e = bb_rbit(&bit);
++		if (e) {
++			return e;
++		}
++		v = (uint8_t)((v << 1) | (uint8_t)bit);
++	}
++	if (send_ack) {
++		bb_low(st.sda);
++	} else {
++		bb_release(st.sda);
++	}
++	delay(BB_DLY);
++	if (bb_scl_high()) {
++		st.stage = 12;
++		return ETIMEDOUT;
++	}
++	delay(BB_DLY);
++	bb_low(st.scl);
++	delay(BB_DLY);
++	bb_release(st.sda);
++	*out = v;
++	return 0;
+ }
+ 
+ static int
+-touch_goodix(void)
++bb_write(uint8_t addr, const uint8_t *buf, unsigned len)
+ {
+-	uint8_t buf[90];
+-	int x[TOUCH_MAX] = {0}, y[TOUCH_MAX] = {0};
+-	uint32_t mask = 0;
+-	int err = touch_read(0x5d, GOODIX_EVENT_REG, true, buf, GOODIX_HEAD_LEN);
+-	if (err) {
+-		return err;
+-	}
+-	if (!(buf[0] & 0x80u)) {
+-		/* Do not acknowledge firmware/config requests that we cannot service. */
+-		if (buf[0] & 0x40u) {
+-			return ENOTSUP;
+-		}
+-		return 0; /* no new touch frame: retain current contacts */
++	int e;
++
++	st.stage = 0;
++	e = bb_bus_prepare();
++	if (e) {
++		return e;
+ 	}
+-	if (!touch_checksum(buf, GOODIX_HEAD_LEN)) {
+-		return EIO; /* header untrusted: no write to the IC */
++	e = bb_start();
++	if (e) {
++		bb_stop();
++		return e;
+ 	}
+-	unsigned n = buf[2] & 15u;
+-	if (n > TOUCH_MAX) {
+-		(void)touch_goodix_ack();
+-		return EIO;
++	e = bb_wbyte((uint8_t)(addr << 1));
++	if (e) {
++		st.stage = 2;
++		bb_stop();
++		return e;
+ 	}
+-	if (n) {
+-		err = touch_read(0x5d, GOODIX_EVENT_REG + GOODIX_HEAD_LEN, true,
+-		    buf + GOODIX_HEAD_LEN, n * GOODIX_POINT_LEN + 2u);
+-		if (err) {
+-			return err;
+-		}
+-		if (!touch_checksum(buf + GOODIX_HEAD_LEN, n * GOODIX_POINT_LEN + 2u)) {
+-			(void)touch_goodix_ack();
+-			return EIO;
++	for (unsigned i = 0; i < len; ++i) {
++		e = bb_wbyte(buf[i]);
++		if (e) {
++			if (st.stage == 0) {
++				st.stage = 20 + (int)i;
++			}
++			bb_stop();
++			return e;
+ 		}
+ 	}
+-	for (unsigned i = 0; i < n; ++i) {
+-		const uint8_t *p = buf + GOODIX_HEAD_LEN + i * GOODIX_POINT_LEN;
+-		unsigned id = p[0] >> 4;
+-		unsigned px = touch_be16(p + 2), py = touch_be16(p + 4);
+-		/* Low nibble 1/3 denotes pen data in the vendor parser. */
+-		if ((p[0] & 15u) == 1u || (p[0] & 15u) == 3u || id >= TOUCH_MAX ||
+-		    (mask & (1u << id)) || px > 1079 || py > 2399) {
+-			(void)touch_goodix_ack();
+-			return EIO;
++	bb_stop();
++	return 0;
++}
++
++static int
++bb_read_reg(uint8_t addr, const uint8_t *wbuf, unsigned wlen,
++    uint8_t *rbuf, unsigned rlen)
++{
++	int e;
++
++	st.stage = 0;
++	e = bb_bus_prepare();
++	if (e) {
++		return e;
++	}
++	e = bb_start();
++	if (e) {
++		bb_stop();
++		return e;
++	}
++	e = bb_wbyte((uint8_t)(addr << 1));
++	if (e) {
++		st.stage = 2;
++		bb_stop();
++		return e;
++	}
++	for (unsigned i = 0; i < wlen; ++i) {
++		e = bb_wbyte(wbuf[i]);
++		if (e) {
++			if (st.stage == 0) {
++				st.stage = 20 + (int)i;
++			}
++			bb_stop();
++			return e;
++		}
++	}
++	e = bb_restart();
++	if (e) {
++		bb_stop();
++		return e;
++	}
++	e = bb_wbyte((uint8_t)((addr << 1) | 1u));
++	if (e) {
++		st.stage = 11;
++		bb_stop();
++		return e;
++	}
++	for (unsigned i = 0; i < rlen; ++i) {
++		e = bb_rbyte(i + 1u < rlen, &rbuf[i]);
++		if (e) {
++			if (st.stage == 0) {
++				st.stage = 30 + (int)i;
++			}
++			bb_stop();
++			return e;
+ 		}
+-		mask |= 1u << id;
+-		x[id] = (int)px;
+-		y[id] = (int)py;
+-	}
+-	err = touch_goodix_ack();
+-	if (!err) {
+-		touch_report(mask, x, y);
+ 	}
+-	return err;
++	bb_stop();
++	return 0;
+ }
+ 
++/* ---- STM FTS5CU56A protocol (Samsung sec_input/stm, I2C) --------------- */
++
+ static int
+-touch_focaltech(void)
++stm_rd(uint8_t cmd, uint8_t *buf, unsigned len)
+ {
+-	uint8_t buf[63];
+-	int x[TOUCH_MAX] = {0}, y[TOUCH_MAX] = {0};
+-	uint32_t mask = 0, seen = 0;
+-	int err = touch_read(0x38, 0, false, buf, sizeof(buf));
+-	if (err) {
+-		return err;
+-	}
+-	unsigned n = buf[2] & 15u, active = 0;
+-	if ((buf[0] & 0x70u) || n > TOUCH_MAX) {
+-		return EIO;
++	return bb_read_reg(STM_ADDR, &cmd, 1, buf, len);
++}
++
++static int
++stm_wr(const uint8_t *buf, unsigned len)
++{
++	return bb_write(STM_ADDR, buf, len);
++}
++
++static int
++stm_reset_and_ready(void)
++{
++	/* stm_ts_systemreset: write 0xFA + {20 00 00 24 81}, wait, then poll
++	 * READ_ONE_EVENT until a status event (stype INFO=2, status_id=0). */
++	const uint8_t reset[6] = { STM_CMD_REG_WR, 0x20, 0x00, 0x00, 0x24, 0x81 };
++	int e = stm_wr(reset, sizeof(reset));
++
++	if (e) {
++		return e;
+ 	}
+-	for (unsigned i = 0; i < TOUCH_MAX; ++i) {
+-		const uint8_t *p = buf + 3u + 6u * i;
+-		unsigned id = p[2] >> 4, event = p[0] >> 6;
+-		if (id >= TOUCH_MAX) {
+-			break; /* vendor's unused-record sentinel */
+-		}
+-		if (seen & (1u << id)) {
+-			return EIO;
+-		}
+-		seen |= 1u << id;
+-		if (event == 1u) {
+-			continue; /* UP record */
+-		}
+-		if (event == 3u) {
+-			return EIO;
++	touch_wait(20);
++	unsigned logged = 0;
++	for (unsigned tries = 0; tries < 150; ++tries) {
++		uint8_t ev[STM_EVENT_SIZE];
++		e = stm_rd(STM_READ_ONE_EVENT, ev, sizeof(ev));
++		if (e) {
++			return e;
++		}
++		unsigned stype = (ev[0] >> 2) & 0x0fu;
++		if (stype == 2u && ev[1] == 0x00u) {
++			printf("SWEET TOUCH: STM ready after %u polls\n", tries + 1u);
++			return 0;
++		}
++		if (ev[0] != 0 && logged < 4) {
++			printf("SWEET TOUCH: reset event %02x %02x %02x %02x\n",
++			    ev[0], ev[1], ev[2], ev[3]);
++			++logged;
+ 		}
+-		unsigned px = ((unsigned)(p[0] & 15u) << 8) | p[1];
+-		unsigned py = ((unsigned)(p[2] & 15u) << 8) | p[3];
+-		if (px > 1079 || py > 2399) {
++		if (ev[0] == 0xffu && ev[1] == 0xffu && ev[2] == 0xffu) {
++			printf("SWEET TOUCH: STM reports broken FW\n");
+ 			return EIO;
+ 		}
+-		mask |= 1u << id;
+-		x[id] = (int)px;
+-		y[id] = (int)py;
+-		++active;
++		touch_wait(20);
+ 	}
+-	if (active != n) {
+-		return EIO;
+-	}
+-	touch_report(mask, x, y);
+-	return 0;
++	return ETIMEDOUT;
+ }
+ 
+-static bool
+-touch_se_init(void)
++static int
++stm_read_info(void)
+ {
+-	uint32_t fw = touch_rd(st.se, SE_FW);
+-	uint32_t tx = touch_rd(st.se, SE_HW_TX), rx = touch_rd(st.se, SE_HW_RX);
+-	uint32_t cfg64 = touch_rd(st.se, 0x64);
+-	printf("SWEET TOUCH: se13 fw=%#x proto=%u status=%#x tx=%#x rx=%#x ios=%#x cfg64=%#x\n",
+-	    fw, (fw >> 8) & 0xffu, touch_rd(st.se, SE_STATUS), tx, rx,
+-	    touch_rd(st.se, 0x908), cfg64);
+-	/*
+-	 * 0x64 bit 0 is SET on SM7325 and CLEAR on the SM7150 this test was
+-	 * written for (2026-12-14: it rejected the A52s' perfectly good
+-	 * sequencer — proto 3, 32-byte FIFOs, idle). It is reported, not judged.
+-	 */
+-	if (((fw >> 8) & 0xffu) != 3u ||
+-	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
+-	    ((tx >> 16) & 0x3fu) < 2u || ((rx >> 16) & 0x3fu) < 2u) {
+-		printf("SWEET TOUCH: SE13 is not an ABL-loaded 32-byte-FIFO I2C sequencer; stopping\n");
+-		return false;
+-	}
+-	if (touch_rd(st.se, SE_STATUS) & 0x1001u) {
+-		printf("SWEET TOUCH: SE13 already busy; probes skipped\n");
+-		return false;
+-	}
+-	touch_wr(st.se, 0xe18, 0); /* no GSI events */
+-	touch_wr(st.se, 0xe1c, 0); /* mask external IRQ routing; poll local status */
+-	touch_wr(st.se, 0x644, 0);
+-	touch_wr(st.se, SE_IRQ_CLR, 0xffffffffu);
+-	touch_wr(st.se, 0x648, 0xffffffffu);
+-	touch_wr(st.se, SE_DMA, 0);
+-	printf("SWEET TOUCH: se13 init irq/dma status=%#x irq=%#x\n",
+-	    touch_rd(st.se, SE_STATUS), touch_rd(st.se, SE_IRQ));
+-	touch_wr(st.se, 0x28, touch_rd(st.se, 0x28) | 0x7fu);
+-	touch_wr(st.se, 0xe30, touch_rd(st.se, 0xe30) | 0x0fu);
+-	touch_wr(st.se, 0x24, 0x7f);
+-	touch_wr(st.se, 0x20, 1);
+-	printf("SWEET TOUCH: se13 init core cgc=%#x dmacfg=%#x status=%#x\n",
+-	    touch_rd(st.se, 0x28), touch_rd(st.se, 0xe30), touch_rd(st.se, SE_STATUS));
+-	touch_wr(st.se, SE_CLK_SEL, 0);
+-	touch_wr(st.se, SE_MCLK, (7u << 4) | 1u);
+-	touch_wr(st.se, SE_SCL, (10u << 20) | (11u << 10) | 26u); /* 100 kHz */
+-	printf("SWEET TOUCH: se13 init clk sel=%#x mclk=%#x scl=%#x\n",
+-	    touch_rd(st.se, SE_CLK_SEL), touch_rd(st.se, SE_MCLK),
+-	    touch_rd(st.se, SE_SCL));
+-	/* Linux 8-bit I2C packing: MSB on the wire, LSB byte first in FIFO. */
+-	touch_wr(st.se, 0x254, 0);
+-	touch_wr(st.se, 0x260, SE_PACK0);
+-	touch_wr(st.se, 0x264, SE_PACK1);
+-	touch_wr(st.se, 0x284, SE_PACK0);
+-	touch_wr(st.se, 0x288, SE_PACK1);
+-	touch_wr(st.se, SE_TX_WM, 0);
+-	touch_wr(st.se, 0x810, 0);
+-	touch_wr(st.se, 0x814, ((rx >> 16) & 0x3fu) - 1u);
+-	touch_wr(st.se, SE_IRQ_EN, SE_EVENTS);
+-	printf("SWEET TOUCH: packing tx=%#x/%#x rx=%#x/%#x gran=%#x\n",
+-	    touch_rd(st.se, 0x260), touch_rd(st.se, 0x264),
+-	    touch_rd(st.se, 0x284), touch_rd(st.se, 0x288), touch_rd(st.se, 0x254));
+-	if (touch_rd(st.se, 0x260) != SE_PACK0 || touch_rd(st.se, 0x264) != SE_PACK1 ||
+-	    touch_rd(st.se, 0x284) != SE_PACK0 || touch_rd(st.se, 0x288) != SE_PACK1 ||
+-	    touch_rd(st.se, 0x254) != 0) {
+-		printf("SWEET TOUCH: packing readback mismatch; probes skipped\n");
+-		return false;
+-	}
+-	if ((touch_rd(st.se, SE_TX_COUNT) & 0xfffffffu) ||
+-	    (touch_rd(st.se, SE_RX_COUNT) & 0x1ffffffu)) {
+-		printf("SWEET TOUCH: inherited FIFO data; probes skipped\n");
+-		return false;
+-	}
+-	return true;
+-}
+-
+-
+-/* ---- STMicroelectronics FTS5CU56A (A52s) ------------------------------- */
+-#define TOUCH_STM_ADDR          0x49u
+-#define TOUCH_STM               3
+-#define STM_READ_INFO           0x80u
+-#define STM_READ_ONE_EVENT      0x85u
+-#define STM_SLEEP_IN            0x90u
+-#define STM_SLEEP_OUT           0x91u
+-#define STM_MS_MT_SENSE_ON      0x93u
+-#define STM_SYSTEM_RESET        0xa0u
+-#define STM_FULL_FORCE_CALIB    0xa2u
+-#define STM_MS_CX_TUNING        0xa3u
+-#define STM_SS_CX_TUNING        0xa4u
++	uint8_t fw[9], id[5], panel[11];
++	int e;
+ 
+-static int stm_x[TOUCH_MAX], stm_y[TOUCH_MAX];
+-static uint32_t stm_mask;
++	memset(fw, 0, sizeof(fw));
++	e = stm_rd(STM_READ_FW_VERSION, fw, sizeof(fw));
++	if (e) {
++		printf("SWEET TOUCH: READ_FW_VERSION err=%d stage=%d\n", e, st.stage);
++		return e;
++	}
++	printf("SWEET TOUCH: STM fw=0x%02x%02x cfg=0x%02x%02x main=0x%02x%02x proj=0x%02x ic=0x%02x mod=0x%02x\n",
++	    fw[0], fw[1], fw[2], fw[3], fw[4], fw[5], fw[6], fw[7], fw[8]);
++
++	memset(id, 0, sizeof(id));
++	e = stm_rd(STM_READ_DEVICE_ID, id, sizeof(id));
++	if (e) {
++		printf("SWEET TOUCH: READ_DEVICE_ID err=%d stage=%d\n", e, st.stage);
++		return e;
++	}
++	printf("SWEET TOUCH: STM chip=%c%c id=0x%02x%02x%02x\n",
++	    (id[0] >= 0x20 && id[0] < 0x7f) ? id[0] : '?',
++	    (id[1] >= 0x20 && id[1] < 0x7f) ? id[1] : '?',
++	    id[2], id[3], id[4]);
++
++	memset(panel, 0, sizeof(panel));
++	e = stm_rd(STM_READ_PANEL_INFO, panel, sizeof(panel));
++	if (e) {
++		printf("SWEET TOUCH: READ_PANEL_INFO err=%d stage=%d\n", e, st.stage);
++		return e;
++	}
++	printf("SWEET TOUCH: STM panel res=%ux%u tx=%u rx=%u\n",
++	    ((unsigned)panel[0] << 8) | panel[1],
++	    ((unsigned)panel[2] << 8) | panel[3], panel[8], panel[9]);
++	return 0;
++}
+ 
+-/* One-byte command (no data phase). */
+ static int
+-touch_stm_cmd(uint8_t cmd)
++stm_wait_echo(const uint8_t *cmd, unsigned n, unsigned delay_ms)
+ {
+-	uint8_t c = cmd;
+-
+-	return touch_msg(TOUCH_STM_ADDR, &c, 1, NULL, 0, false);
++	touch_wait(delay_ms ? delay_ms : 5);
++	for (unsigned tries = 0; tries < 120; ++tries) {
++		uint8_t ev[STM_EVENT_SIZE];
++		int e = stm_rd(STM_READ_ONE_EVENT, ev, sizeof(ev));
++		if (e) {
++			return e;
++		}
++		if (ev[0] == 0x43u && ev[1] == 0x01u) {
++			bool match = true;
++			unsigned cnt = n > 4u ? 4u : n;
++			for (unsigned i = 0; i < cnt; ++i) {
++				if (ev[2 + i] != cmd[i]) {
++					match = false;
++					break;
++				}
++			}
++			if (match) {
++				return 0;
++			}
++		}
++		touch_wait(5);
++	}
++	return ETIMEDOUT;
+ }
+ 
+-/* Command byte, repeated start, read len bytes. */
+ static int
+-touch_stm_read(uint8_t cmd, uint8_t *buf, unsigned len)
++stm_cmd_echo(uint8_t cmd, unsigned delay_ms)
+ {
+-	return touch_read(TOUCH_STM_ADDR, cmd, false, buf, len);
++	uint8_t c = cmd;
++	int e = stm_wr(&c, 1);
++	if (e) {
++		return e;
++	}
++	return stm_wait_echo(&c, 1, delay_ms);
+ }
+ 
+-/*
+- * Power the analog rail, then read the eight information bytes. This is the
+- * go/no-go test for the whole bus: the chip id is 0x5631 ("V1") on the
+- * FTS5CU56A family, fw/config ids identify the firmware it booted from.
+- */
+-static bool
+-touch_stm_probe(void)
++static int
++stm_init_device(void)
+ {
+-	uint8_t info[8];
+-	int pe = sweet_rpmh_vreg_enable("ldoc7", 3000);
++	int e;
++	const uint8_t touchtype[3] = { STM_CMD_SET_TOUCH, STM_TOUCHTYPE_DEFAULT, 0x00 };
++	const uint8_t scanmode[3] = { STM_CMD_SCAN_MODE, 0x00, 0x01 };
++	const uint8_t sense_on = STM_CMD_SENSE_ON;
+ 
+-	printf("SWEET TOUCH: pm8350c ldo7 3.0 V -> %d\n", pe);
+-	touch_wait(20);
+-	st.probing = true;    /* report the transfer in detail */
+-	int err = touch_stm_read(STM_READ_INFO, info, sizeof(info));
+-	st.probing = false;
+-	printf("SWEET TOUCH: STM READ_INFO err=%d irq=%#x seen=%#x\n",
+-	    err, st.irq_last, st.irq_status);
+-	if (err) {
+-		return false;
+-	}
+-	printf("SWEET TOUCH: STM chip=0x%02x%02x ver=%u fw=0x%02x%02x cfg=%#x/%u\n",
+-	    info[6], info[7], info[0], info[2], info[3], info[4], info[5]);
+-	return true;
+-}
+-
+-/* Event stream is incremental: keep the contact state across polls. */
+-static int
+-touch_stm_poll(void)
+-{
+-	for (unsigned n = 0; n < 16; ++n) {
+-		uint8_t ev[8];
+-		int err = touch_stm_read(STM_READ_ONE_EVENT, ev, sizeof(ev));
+-		if (err) {
+-			return err;
+-		}
+-		unsigned id = ev[0] & 0x0fu, slot = ev[0] >> 4;
+-		if (id == 0) {
+-			break;                  /* no event */
+-		}
+-		if (id == 0x10u || id == 0x11u || id == 0x16u) {
+-			continue;               /* controller ready / status */
+-		}
+-		if (slot >= TOUCH_MAX) {
+-			continue;
+-		}
+-		if (id == 4u) {                 /* multi-touch leave */
+-			stm_mask &= ~(1u << slot);
+-			continue;
+-		}
+-		if (id == 3u || id == 5u) {     /* enter / motion */
+-			unsigned px = ev[1] | ((unsigned)(ev[2] & 0x0fu) << 8);
+-			unsigned py = (ev[2] >> 4) | ((unsigned)ev[3] << 4);
+-			/* sec,max_coords is 4096x4096; the panel is 1080x2400. */
+-			stm_x[slot] = (int)(px * 135u / 512u);
+-			stm_y[slot] = (int)(py * 75u / 128u);
+-			stm_mask |= 1u << slot;
+-			continue;
+-		}
+-		/* keys, hover and errors: not used on this port */
++	e = stm_wr(touchtype, sizeof(touchtype));
++	printf("SWEET TOUCH: STM touchtype -> %d\n", e);
++	if (e) {
++		return e;
+ 	}
+-	touch_report(stm_mask, stm_x, stm_y);
++	touch_wait(10);
++
++	e = stm_cmd_echo(STM_CMD_FORCE_CAL, 100);
++	printf("SWEET TOUCH: STM force calib -> %d\n", e);
++	if (e) {
++		return e;
++	}
++
++	e = stm_cmd_echo(STM_CLEAR_ALL_EVENT, 100);
++	printf("SWEET TOUCH: STM clear events -> %d\n", e);
++	if (e) {
++		return e;
++	}
++
++	e = stm_wr(scanmode, sizeof(scanmode));
++	if (!e) {
++		e = stm_wait_echo(scanmode, sizeof(scanmode), 20);
++	}
++	printf("SWEET TOUCH: STM scan mode 1 -> %d\n", e);
++	if (e) {
++		return e;
++	}
++
++	e = stm_wr(&sense_on, 1);
++	printf("SWEET TOUCH: STM sense on -> %d\n", e);
++	if (e) {
++		return e;
++	}
++	touch_wait(20);
+ 	return 0;
+ }
+ 
+ static void
+-touch_stm_run(void)
++stm_handle_event(const uint8_t *ev)
+ {
+-	printf("SWEET TOUCH: STM system reset -> %d\n", touch_stm_cmd(STM_SYSTEM_RESET));
+-	touch_wait(120);
+-	printf("SWEET TOUCH: STM sleep out -> %d\n", touch_stm_cmd(STM_SLEEP_OUT));
+-	touch_wait(50);
+-	(void)touch_stm_cmd(STM_MS_CX_TUNING);
+-	(void)touch_stm_cmd(STM_SS_CX_TUNING);
+-	(void)touch_stm_cmd(STM_FULL_FORCE_CALIB);
+-	touch_wait(50);
+-	printf("SWEET TOUCH: STM multi-touch sense on -> %d\n",
+-	    touch_stm_cmd(STM_MS_MT_SENSE_ON));
+-	touch_wait(20);
+-	st.kind = TOUCH_STM;
+-	printf("SWEET TOUCH: STM running, 4096x4096 -> 1080x2400, poll=10ms\n");
+-	unsigned errors = 0;
+-	while (!st.dead) {
+-		int err = touch_stm_poll();
+-		if (err) {
+-			if ((errors++ % 100u) == 0) {
+-				printf("SWEET TOUCH: STM poll err=%d irq=%#x\n",
+-				    err, st.irq_status);
++	unsigned eid = ev[0] & 0x03u;
++	unsigned stype = (ev[0] >> 2) & 0x0fu;
++	unsigned status = ev[1];
++
++	if (eid == 0u) {
++		unsigned tid = (ev[0] >> 2) & 0x0fu;
++		unsigned action = (ev[0] >> 6) & 0x03u;
++		unsigned px = ((unsigned)ev[1] << 4) | (ev[3] >> 4);
++		unsigned py = ((unsigned)ev[2] << 4) | (ev[3] & 0x0fu);
++		if (tid >= STM_MAX) {
++			return;
++		}
++		if (action == 3u) {
++			uint32_t bit = 1u << tid;
++			if (st.down & bit) {
++				st.down &= ~bit;
++				sweet_hid_touch((int)tid, 0, st.x[tid], st.y[tid]);
++			}
++			return;
++		}
++		if (action == 1u || action == 2u) {
++			int nx = (int)(px * 135u / 512u);
++			int ny = (int)(py * 75u / 128u);
++			uint32_t bit = 1u << tid;
++			if (!(st.down & bit) || st.x[tid] != nx || st.y[tid] != ny) {
++				st.x[tid] = nx;
++				st.y[tid] = ny;
++				st.down |= bit;
++				sweet_hid_touch((int)tid, 1, nx, ny);
+ 			}
+-		} else {
+-			errors = 0;
+ 		}
+-		touch_wait(10);
++		return;
++	}
++	if (eid == 1u && stype == 2u && status == 0u && ev[2] == 0x10u) {
++		printf("SWEET TOUCH: STM reports IC reset event\n");
++	}
++}
++
++static int
++stm_poll(void)
++{
++	uint8_t buf[STM_MAX_EVENTS * STM_EVENT_SIZE];
++	int e = stm_rd(STM_READ_ONE_EVENT, buf, STM_EVENT_SIZE);
++
++	if (e) {
++		return e;
+ 	}
+-	(void)touch_stm_cmd(STM_MS_MT_SENSE_ON + 1u); /* 0x94: hover off, unused */
+-	touch_report(0, stm_x, stm_y);
++	if (buf[0] == 0) {
++		return 0;
++	}
++	unsigned n = 1u + (buf[7] & 0x1fu);
++	if (n > STM_MAX_EVENTS) {
++		n = STM_MAX_EVENTS;
++	}
++	if (n > 1u) {
++		e = stm_rd(STM_READ_ALL_EVENT, buf + STM_EVENT_SIZE,
++		    (n - 1u) * STM_EVENT_SIZE);
++		if (e) {
++			n = 1u;
++		}
++	}
++	for (unsigned i = 0; i < n; ++i) {
++		stm_handle_event(buf + i * STM_EVENT_SIZE);
++	}
++	return 0;
++}
++
++static const char *
++bb_stage_name(int stage)
++{
++	if (stage < 0) {
++		return "bus-stuck";
++	}
++	if (stage == 0) {
++		return "ok";
++	}
++	if (stage >= 1 && stage <= 9) {
++		return "start/bit";
++	}
++	if (stage == 10) {
++		return "restart";
++	}
++	if (stage == 11) {
++		return "addr-r";
++	}
++	if (stage >= 12 && stage <= 19) {
++		return "read";
++	}
++	if (stage >= 20 && stage <= 29) {
++		return "write-byte";
++	}
++	return "read-byte";
+ }
+ 
+ static void
+@@ -782,102 +701,74 @@
+ 	unsigned delay_s = 45;
+ 	(void)arg;
+ 	(void)result;
+-	/*
+-	 * Start late (boot-arg sweettouchdelay, seconds): if the bus access
+-	 * below hangs the SoC, the persistent log and the GUI got there first.
+-	 */
++
+ 	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
+ 	printf("SWEET TOUCH: starting in %u s\n", delay_s);
+ 	touch_wait(delay_s * 1000u);
+-	printf("SWEET TOUCH: mapping GCC/TLMM/SE13\n");
+-	st.gcc = ml_io_map(TOUCH_GCC_PA, 0x60000);
+-	st.gpio = ml_io_map(TOUCH_TLMM_PA, 0x5b000);
+-	st.se = ml_io_map(TOUCH_SE_PA, 0x4000);
+-	if (!st.gcc || !st.gpio || !st.se) {
+-		printf("SWEET TOUCH: MMIO mapping failed\n");
+-		goto out;
+-	}
+-	if (!touch_pins() || !touch_clocks() || !touch_se_init()) {
++
++	printf("SWEET TOUCH: A52s bit-bang I2C (TLMM gpio52/53), STM 0x49\n");
++	st.gpio = ml_io_map(TOUCH_TLMM_PA, TOUCH_TLMM_SIZE);
++	if (!st.gpio) {
++		printf("SWEET TOUCH: TLMM mapping failed\n");
+ 		goto out;
+ 	}
+-	/*
+-	 * A52s: the panel controller is an STM FTS5CU56A on this bus. Its power,
+-	 * pins and protocol are unrelated to the Redmi's two chips, so by default
+-	 * only the STM path runs; the legacy path below pokes Redmi GPIO numbers
+-	 * and is reachable only on request.
+-	 */
+-	uint32_t legacy_path = 0;
+-	PE_parse_boot_argn("sweetlegacytouch", &legacy_path, sizeof(legacy_path));
+-	if (!legacy_path) {
+-		if (touch_stm_probe()) {
+-			touch_stm_run();
++	printf("SWEET TOUCH: tlmm before gpio52 cfg=%#x io=%#x gpio53 cfg=%#x io=%#x\n",
++	    touch_rd(st.gpio, TOUCH_GPIO_CFG(52)), touch_rd(st.gpio, TOUCH_GPIO_IO(52)),
++	    touch_rd(st.gpio, TOUCH_GPIO_CFG(53)), touch_rd(st.gpio, TOUCH_GPIO_IO(53)));
++
++	int pe = sweet_rpmh_vreg_enable("ldoc7", 3000);
++	printf("SWEET TOUCH: pm8350c ldo7 3.0 V -> %d\n", pe);
++	touch_wait(20);
++
++	static const unsigned orient[2][2] = { {52, 53}, {53, 52} };
++	int boot_err = EIO;
++	bool found = false;
++	for (unsigned o = 0; o < 2 && !found; ++o) {
++		st.scl = orient[o][0];
++		st.sda = orient[o][1];
++		gpio_input_pullup(TOUCH_GPIO52);
++		gpio_input_pullup(TOUCH_GPIO53);
++		delay(100);
++		printf("SWEET TOUCH: bus try %u (scl=%u sda=%u) idle gpio52=%d gpio53=%d\n",
++		    o, st.scl, st.sda, bb_level(TOUCH_GPIO52), bb_level(TOUCH_GPIO53));
++		boot_err = stm_reset_and_ready();
++		printf("SWEET TOUCH: bus try %u -> err=%d stage=%s(%d)\n",
++		    o, boot_err, bb_stage_name(st.stage), st.stage);
++		if (boot_err == 0) {
++			found = true;
+ 		} else {
+-			printf("SWEET TOUCH: no STM answer at 0x%02x; stopping\n",
+-			    TOUCH_STM_ADDR);
++			bb_stop();
++			delay(100);
+ 		}
++	}
++	if (!found) {
++		printf("SWEET TOUCH: no STM answer; stopping (ldoc7=%d)\n", pe);
+ 		goto out;
+ 	}
+-	printf("SWEET TOUCH: TLMM reset=%#x irq=%#x vdd90=%#x; voting L11C through RPMh\n",
+-	    touch_rd(st.gpio, TOUCH_GPIO_IO(8)), touch_rd(st.gpio, TOUCH_GPIO_IO(9)),
+-	    touch_rd(st.gpio, TOUCH_GPIO_IO(90)));
+-	/* Keep the IC in reset while its rails settle; IRQ stays an input. */
+-	touch_gpio(9, 0, 3, 3, false, false); /* IRQ input, 8 mA, pull-up */
+-	touch_gpio(8, 0, 3, 3, true, false);
+-	int power_error = sweet_rpmh_vreg_enable("ldoc11", 3200);
+-	if (power_error) {
+-		printf("SWEET TOUCH: L11C RPMh enable failed %d; probes skipped\n", power_error);
++	printf("SWEET TOUCH: STM bus ok on scl=%u sda=%u\n", st.scl, st.sda);
++
++	if (stm_read_info()) {
++		printf("SWEET TOUCH: STM info failed; stopping\n");
+ 		goto out;
+ 	}
+-	touch_gpio(90, 0, 0, 0, true, true); /* board digital power enable */
+-	touch_wait(10); /* conservative rail settling; not a DT timing value */
+-	touch_gpio(6, 1, 0, 0, false, false); /* qup11 SDA/SCL, 2 mA */
+-	touch_gpio(7, 1, 0, 0, false, false);
+-	/* Vendor GT9896 dev_confirm: reset low 2 ms, then high. */
+-	touch_gpio(8, 0, 3, 3, true, false);
+-	touch_wait(2);
+-	touch_gpio(8, 0, 3, 3, true, true);
+-	touch_wait(300); /* exceeds vendor 5 ms test + 95 ms post-test wait */
+-	uint8_t gid[32], legacy[32], fid1 = 0, fid2 = 0;
+-	st.probing = true;
+-	int ge = touch_probe_info(GOODIX_PID_REG, gid);
+-	printf("SWEET TOUCH: probe 0x5d err=%d pid=%02x%02x%02x%02x fw=%02x.%02x.%02x.%02x irq=%#x\n",
+-	    ge, gid[0], gid[1], gid[2], gid[3], gid[8], gid[9], gid[10], gid[11], st.irq_status);
+-	(void)touch_probe_info(0x8240, legacy);
+-	int fe1 = touch_read(0x38, 0xa3, false, &fid1, 1);
+-	int fe2 = touch_read(0x38, 0x9f, false, &fid2, 1);
+-	printf("SWEET TOUCH: probe 0x38 err=%d/%d chip-id=%02x:%02x irq=%#x\n",
+-	    fe1, fe2, fid1, fid2, st.irq_status);
+-	st.probing = false;
+-	bool goodix = !ge && gid[0] == '9' && gid[1] == '8' && gid[2] == '9' && gid[3] == '6';
+-	bool fts = !fe1 && !fe2 && fid1 == 0x54 && fid2 == 0x52;
+-	if (st.dead || goodix == fts) {
+-		printf("SWEET TOUCH: no unique supported IC (goodix=%d fts=%d dead=%d); stopping\n",
+-		    goodix, fts, st.dead);
++	if (stm_init_device()) {
++		printf("SWEET TOUCH: STM init failed; stopping\n");
+ 		goto out;
+ 	}
+-	st.kind = goodix ? TOUCH_GOODIX : TOUCH_FTS;
+-	printf("SWEET TOUCH: selected %s, 1080x2400, poll=10ms irq-hint=%d\n",
+-	    goodix ? "GT9896 Yellowstone" : "Focaltech 54:52", st.irq_hint);
+-	unsigned errors = 0, ticks = 0;
+-	while (!st.dead) {
+-		/* Optional IRQ hint still reads every 100ms, and always while down. */
+-		if (!st.irq_hint || st.active || !(touch_rd(st.gpio, TOUCH_GPIO_IO(9)) & 1u) ||
+-		    (++ticks % 10u) == 0) {
+-			int err = st.kind == TOUCH_GOODIX ? touch_goodix() : touch_focaltech();
+-			if (err) {
+-				if ((errors++ % 100u) == 0) {
+-					printf("SWEET TOUCH: report err=%d irq=%#x\n", err, st.irq_status);
+-				}
+-				if (errors == 10) {
+-					touch_report(0, st.x, st.y); /* release after persistent bad reads */
+-				}
+-			} else {
+-				errors = 0;
++	printf("SWEET TOUCH: STM running, 4096x4096 -> 1080x2400, poll=10ms\n");
++	unsigned errors = 0;
++	while (1) {
++		int err = stm_poll();
++		if (err) {
++			if ((errors++ % 100u) == 0) {
++				printf("SWEET TOUCH: STM poll err=%d stage=%d\n", err, st.stage);
+ 			}
++			bb_stop();
++		} else {
++			errors = 0;
+ 		}
+ 		touch_wait(10);
+ 	}
+-	touch_report(0, st.x, st.y);
+ out:
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+@@ -888,12 +779,12 @@
+ {
+ 	int enabled = 1;
+ 	thread_t thread;
++
+ 	if (st.started) {
+ 		return;
+ 	}
+ 	st.started = true;
+ 	(void)PE_parse_boot_argn("sweettouch", &enabled, sizeof(enabled));
+-	(void)PE_parse_boot_argn("sweettouchirq", &st.irq_hint, sizeof(st.irq_hint));
+ 	if (!enabled) {
+ 		printf("SWEET TOUCH: disabled (sweettouch=0)\n");
+ 		return;
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -206,12 +206,21 @@
+ }
+ 
+ static bool
++rh_idle(unsigned t)
++{
++	uint32_t b = t * RH_TCS_STRIDE;
++	uint32_t status = rh_read(rh_tcs, b + RH_STATUS);
++
++	/* Nonzero and not bus error: the controller reports this TCS idle. */
++	return status != 0 && status != 0xffffffffu;
++}
++
++static bool
+ rh_free(unsigned t)
+ {
+ 	uint32_t b = t * RH_TCS_STRIDE;
+ 	/* Idle alone is insufficient: a sleep/wake payload can be armed and idle. */
+-	return rh_read(rh_tcs, b + RH_STATUS) != 0 &&
+-	    rh_read(rh_tcs, b + RH_STATUS) != 0xffffffffu &&
++	return rh_idle(t) &&
+ 	    rh_read(rh_tcs, b + RH_CONTROL) == 0 &&
+ 	    rh_read(rh_tcs, b + RH_ENABLE) == 0 &&
+ 	    rh_read(rh_tcs, b + RH_WAIT) == 0 &&
+@@ -221,35 +230,55 @@
+ static int
+ rh_send(uint32_t address, unsigned mv)
+ {
+-	int chosen = -1;
++	int chosen = -1, reusable = -1;
++
+ 	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
+ 		uint32_t b = t * RH_TCS_STRIDE;
+ 		uint32_t enabled = rh_read(rh_tcs, b + RH_ENABLE);
++		uint32_t control = rh_read(rh_tcs, b + RH_CONTROL);
++		uint32_t wait = rh_read(rh_tcs, b + RH_WAIT);
+ 		printf("SWEET RPMH: ACTIVE TCS%u idle=%#x control=%#x enable=%#x wait=%#x\n",
+-		    t, rh_read(rh_tcs, b + RH_STATUS), rh_read(rh_tcs, b + RH_CONTROL),
+-		    enabled, rh_read(rh_tcs, b + RH_WAIT));
++		    t, rh_read(rh_tcs, b + RH_STATUS), control, enabled, wait);
+ 		if (enabled & ~((1u << rh_ncpt) - 1u)) {
+ 			return EIO;
+ 		}
+ 		for (unsigned c = 0; c < rh_ncpt; ++c) {
+-			if ((enabled & (1u << c)) &&
+-			    (rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE) & ~15u) == address) {
+-				printf("SWEET RPMH: conflicting inherited L11C request in TCS%u\n", t);
+-				return EBUSY;
++			if (enabled & (1u << c)) {
++				uint32_t ca = rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE);
++				uint32_t cd = rh_read(rh_tcs, b + RH_DATA + c * RH_CMD_STRIDE);
++				uint32_t cm = rh_read(rh_tcs, b + RH_MSGID + c * RH_CMD_STRIDE);
++				uint32_t cs = rh_read(rh_tcs, b + RH_CMD_STATUS + c * RH_CMD_STRIDE);
++				printf("SWEET RPMH: TCS%u cmd%u msgid=%#x addr=%#x data=%#x status=%#x\n",
++				    t, c, cm, ca, cd, cs);
++				if ((ca & ~15u) == address) {
++					printf("SWEET RPMH: conflicting inherited request in TCS%u\n", t);
++					return EBUSY;
++				}
+ 			}
+ 		}
+ 		if (chosen < 0 && rh_free(t)) {
+ 			chosen = (int)t;
+ 		}
++		/*
++		 * An idle ACTIVE TCS with no enabled commands and no wait mask is
++		 * reusable like Linux's software-tracked free TCS; a leftover AMC
++		 * control bit is cleared below the way __tcs_trigger does.
++		 */
++		if (reusable < 0 && rh_idle(t) && enabled == 0 && wait == 0) {
++			reusable = (int)t;
++		}
+ 	}
+ 	if (chosen < 0) {
+-		printf("SWEET RPMH: no empty idle ACTIVE TCS; leaving inherited state intact\n");
++		chosen = reusable;
++	}
++	if (chosen < 0) {
++		printf("SWEET RPMH: no idle reusable ACTIVE TCS; leaving inherited state intact\n");
+ 		return EBUSY;
+ 	}
+ 	unsigned t = (unsigned)chosen;
+ 	uint32_t b = t * RH_TCS_STRIDE, bit = 1u << t;
+ 	uint32_t irq_en = rh_read(rh_tcs, RH_IRQ_EN);
+-	if (irq_en == 0xffffffffu || !rh_free(t)) {
++	if (irq_en == 0xffffffffu || !rh_idle(t)) {
+ 		return EBUSY;
+ 	}
+ 	/* Only this TCS's source is masked. Other sources/CPU IRQs remain intact. */
+@@ -257,13 +286,34 @@
+ 		rh_poisoned = true;
+ 		return EIO;
+ 	}
+-	if (!rh_free(t)) {
++	if (!rh_idle(t) || rh_read(rh_tcs, b + RH_ENABLE) != 0 ||
++	    rh_read(rh_tcs, b + RH_WAIT) != 0) {
+ 		/* No payload was touched. Do not acknowledge somebody else's IRQ. */
+ 		if (!rh_sync(RH_IRQ_EN, (rh_read(rh_tcs, RH_IRQ_EN) & ~bit) | (irq_en & bit))) {
+ 			rh_poisoned = true;
+ 		}
+ 		return EBUSY;
+ 	}
++	/* Drop a stale completion of our own slot, then clear leftover AMC bits. */
++	rh_write(rh_tcs, RH_IRQ_CLEAR, bit);
++	uint32_t ctl = rh_read(rh_tcs, b + RH_CONTROL);
++	if (ctl & RH_TRIGGER) {
++		if (!rh_sync(b + RH_CONTROL, ctl & ~RH_TRIGGER)) {
++			rh_poisoned = true;
++			return EIO;
++		}
++		ctl &= ~RH_TRIGGER;
++	}
++	if (ctl & RH_AMC_EN) {
++		if (!rh_sync(b + RH_CONTROL, ctl & ~RH_AMC_EN)) {
++			rh_poisoned = true;
++			return EIO;
++		}
++	}
++	if (!rh_sync(b + RH_ENABLE, 0) || !rh_sync(b + RH_WAIT, 0)) {
++		rh_poisoned = true;
++		return EIO;
++	}
+ 	/* From here an uncertain write/timeout quarantines our slot for this boot. */
+ 	rh_poisoned = true;
+ 	/* HPM (raw 7) is supported by this PMIC5 LDO; enable comes last. */
