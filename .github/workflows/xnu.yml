@@ -188,7 +188,17 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
+          # The runner image already ships jq, cmake, ninja, git, curl and
+          # xcodes. Calling brew on macos-15-intel stalled for >28 min on
+          # 2026-12-15 (run 49565895256), so never invoke it here. build.sh's
+          # install_deps only runs brew if one of jq/gum/xcodes/cmake/ninja is
+          # missing; gum is used solely by its interactive version menu,
+          # which MACOS_VERSION bypasses, so provide a harmless stub for it.
+          for tool in jq cmake ninja xcodes; do
+            command -v "$tool" || { echo "::error::missing preinstalled tool $tool"; exit 1; }
+          done
+          printf '#!/bin/sh\necho "$*"\n' | sudo tee /usr/local/bin/gum >/dev/null
+          sudo chmod +x /usr/local/bin/gum
           # build.sh only checks that xcodes exists; it was stubbed while
           # Xcode was preinstalled, and the step above used the real one
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
