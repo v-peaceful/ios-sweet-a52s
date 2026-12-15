@@ -1,0 +1,40 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -408,14 +408,21 @@
+ 		{ "hub_cx_int",       GPUCC_HUB_CX_INT_CLK },
+ 		{ "cb",               GPUCC_CB_CLK },
+ 	};
+-	vm_offset_t gcc = ml_io_map(GPU_GCC_PA, GPU_GCC_SIZE);
+-	vm_offset_t cc = ml_io_map(GPU_GPUCC_PA, GPU_GPUCC_SIZE);
++	vm_offset_t gcc, cc;
+ 	bool all = true;
+ 
++	printf("SWEET GPU: level 4 clock 4: entering gpu_enable_clocks at t=%llu (3 s)\n",
++	    (unsigned long long)mach_absolute_time());
++	delay(3000000);
++	gcc = ml_io_map(GPU_GCC_PA, GPU_GCC_SIZE);
++	cc = ml_io_map(GPU_GPUCC_PA, GPU_GPUCC_SIZE);
+ 	if (gcc == 0 || cc == 0) {
+ 		printf("SWEET GPU: clock map failed\n");
+ 		return false;
+ 	}
++	printf("SWEET GPU: level 4 clock 4: maps done at t=%llu; branches in 3 s\n",
++	    (unsigned long long)mach_absolute_time());
++	delay(3000000);
+ 	for (unsigned i = 0; i < sizeof(gcc_clks) / sizeof(gcc_clks[0]); i++) {
+ 		uint32_t v, rb;
+ 
+@@ -577,7 +584,11 @@
+ 			return;
+ 		}
+ 	}
+-	printf("SWEET GPU: level 4 clock 4/4: about to enable the GMU clocks (3 s)\n");
++	printf("SWEET GPU: level 4 clock 4/4: about to enable the GMU clocks (3 s) at t=%llu\n",
++	    (unsigned long long)mach_absolute_time());
++	delay(3000000);
++	printf("SWEET GPU: level 4 clock 4/4: delay done at t=%llu; calling gpu_enable_clocks in 3 s\n",
++	    (unsigned long long)mach_absolute_time());
+ 	delay(3000000);
+ 	if (!gpu_enable_clocks()) {
+ 		printf("SWEET GPU: a clock did not enable; stopping before the GMU\n");
