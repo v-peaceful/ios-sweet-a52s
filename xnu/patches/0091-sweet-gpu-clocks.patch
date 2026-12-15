@@ -1,0 +1,151 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 1645a32..7a1ca8b 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -88,6 +88,8 @@ void sweet_gpu_probe(void);
+ #define GPUCC_HUB_CX_INT_CLK	0x01204u	/* gpu_cc_hub_cx_int_clk, DT id 15 */
+ #define GPUCC_CB_CLK		0x01170u	/* forced always-on by gpu_cc_yupik_probe */
+ #define GPUCC_GMU_CLK_SRC	0x01120u	/* gpu_cc_gmu_clk_src, cmd_rcgr */
++#define GPUCC_HUB_CLK_SRC	0x0117cu	/* gpu_cc_hub_clk_src, cmd_rcgr */
++#define GPUCC_HUB_AHB_DIV	0x011c0u	/* gpu_cc_hub_ahb_div_clk_src (RO divider) */
+ 
+ /*
+  * ---- GMU (a6xx_reg.h) -------------------------------------------------
+@@ -114,6 +116,17 @@ void sweet_gpu_probe(void);
+ #define CBCR_ENABLE		(1u << 0)
+ #define CBCR_HALT		(1u << 31)
+ 
++/* RCG2 registers and bits, clk-rcg2.c (hid_width 5, mnd_width 0 here) */
++#define RCG_CMD_UPDATE		(1u << 0)
++#define RCG_CMD_ROOT_EN		(1u << 1)
++#define RCG_CMD_ROOT_OFF	(1u << 31)
++#define RCG_CFG_DIV_MASK	0x1fu
++#define RCG_CFG_SRC_SEL_MASK	(0x7u << 8)
++#define RCG_CFG_MODE_MASK	(0x3u << 12)
++#define RCG_CFG_HW_CTRL_MASK	(1u << 20)
++#define RCG_CFG_MASK		(RCG_CFG_DIV_MASK | RCG_CFG_SRC_SEL_MASK | \
++				 RCG_CFG_MODE_MASK | RCG_CFG_HW_CTRL_MASK)
++
+ /* A6XX_GMU_SPTPRAC_PWR_CLK_STATUS, adreno_a6xx_gmu.c */
+ #define SPTPRAC_POWER_OFF	(1u << 2)
+ #define SP_CLK_OFF		(1u << 4)
+@@ -237,6 +250,12 @@ gpu_probe_gpucc(void)
+ 	v = gpu_rd(cc, GPUCC_GMU_CLK_SRC);
+ 	printf("SWEET GPU: gpucc gmu_clk_src     +0x%05x = 0x%08x (left as the bootloader set it)\n",
+ 	    GPUCC_GMU_CLK_SRC, v);
++	v = gpu_rd(cc, GPUCC_HUB_CLK_SRC);
++	printf("SWEET GPU: gpucc hub_clk_src     +0x%05x = 0x%08x (root_off=%u)\n",
++	    GPUCC_HUB_CLK_SRC, v, (v & RCG_CMD_ROOT_OFF) ? 1u : 0u);
++	v = gpu_rd(cc, GPUCC_HUB_AHB_DIV);
++	printf("SWEET GPU: gpucc hub_ahb_div     +0x%05x = 0x%08x (div=%u)\n",
++	    GPUCC_HUB_AHB_DIV, v, v & 0xfu);
+ }
+ 
+ /*
+@@ -287,6 +306,75 @@ gpu_enable_cx_gdsc(vm_offset_t cc)
+ 	return true;
+ }
+ 
++/*
++ * Level 4, clocks part 1: the two root clock generators behind the GMU
++ * clocks and the GCC votes they run from. KGSL's a6xx_gmu_enable_clks()
++ * asks for 200 MHz on gmu_clk and 150 MHz on hub_clk before it enables the
++ * branch clocks; both frequency-table entries select the GCC GPU GPLL0
++ * divided branch and the divider 2*1.5-1 = 2 (gmu) / 2*2-1 = 3 (hub)
++ * (gpucc-yupik.c: ftbl_gpu_cc_gmu_clk_src, ftbl_gpu_cc_hub_clk_src). The
++ * sequence is clk_rcg2_enable(): raise CMD_ROOT_EN and wait for
++ * CMD_ROOT_OFF to clear, write CFG_RCGR, pulse CMD_UPDATE, drop ROOT_EN.
++ * The GCC vote bits are the enable bits of gcc_gpu_gpll0_clk_src (15) and
++ * gcc_gpu_gpll0_div_clk_src (16) in gcc-yupik.c.
++ */
++static bool
++gpu_enable_gpll0_votes(void)
++{
++	vm_offset_t gcc = ml_io_map(GPU_GCC_PA, GPU_GCC_SIZE);
++	uint32_t v, want, rb;
++
++	if (gcc == 0) {
++		printf("SWEET GPU: GCC map failed\n");
++		return false;
++	}
++	v = gpu_rd(gcc, GCC_GPU_GPLL0_VOTE);
++	want = v | (1u << 15) | (1u << 16);
++	if (want != v) {
++		gpu_wr(gcc, GCC_GPU_GPLL0_VOTE, want);
++	}
++	rb = gpu_rd(gcc, GCC_GPU_GPLL0_VOTE);
++	printf("SWEET GPU: gcc gpll0 vote 0x%08x -> 0x%08x (src=%u div=%u)\n",
++	    v, rb, (rb >> 15) & 1u, (rb >> 16) & 1u);
++	return (rb & (1u << 16)) != 0;
++}
++
++static bool
++gpu_rcg_start(vm_offset_t cc, const char *name, uint32_t off, uint32_t cfg)
++{
++	uint32_t cmd, old_cfg, new_cfg, rb;
++	bool root_on = false, updated = false;
++
++	cmd = gpu_rd(cc, off);
++	gpu_wr(cc, off, cmd | RCG_CMD_ROOT_EN);
++	for (int i = 0; i < 500; i++) {
++		if (!(gpu_rd(cc, off) & RCG_CMD_ROOT_OFF)) {
++			root_on = true;
++			break;
++		}
++		delay(1);
++	}
++	old_cfg = gpu_rd(cc, off + 4);
++	new_cfg = (old_cfg & ~RCG_CFG_MASK) | (cfg & RCG_CFG_MASK);
++	gpu_wr(cc, off + 4, new_cfg);
++	cmd = gpu_rd(cc, off);
++	gpu_wr(cc, off, cmd | RCG_CMD_UPDATE);
++	for (int i = 0; i < 500; i++) {
++		if (!(gpu_rd(cc, off) & RCG_CMD_UPDATE)) {
++			updated = true;
++			break;
++		}
++		delay(1);
++	}
++	cmd = gpu_rd(cc, off);
++	gpu_wr(cc, off, cmd & ~RCG_CMD_ROOT_EN);
++	rb = gpu_rd(cc, off);
++	printf("SWEET GPU: rcg %s +0x%04x cfg 0x%05x -> 0x%05x cmd 0x%08x (root_on=%u updated=%u)\n",
++	    name, off, old_cfg, gpu_rd(cc, off + 4), rb,
++	    root_on ? 1u : 0u, updated ? 1u : 0u);
++	return root_on && updated && !(rb & RCG_CMD_ROOT_OFF);
++}
++
+ /*
+  * Level 4b: open the branch gates the GMU node lists in the device tree
+  * (gmu_clk, cxo_clk, axi_clk, memnoc_clk, ahb_clk, hub_clk, smmu_vote) plus
+@@ -419,6 +507,30 @@ sweet_gpu_probe(void)
+ 			return;
+ 		}
+ 	}
++	printf("SWEET GPU: level 4: enabling the GPU GPLL0 votes (writes)\n");
++	if (!gpu_enable_gpll0_votes()) {
++		printf("SWEET GPU: GPLL0 vote failed; stopping\n");
++		return;
++	}
++	printf("SWEET GPU: level 4: starting the GMU and hub RCGs (writes)\n");
++	{
++		vm_offset_t cc = ml_io_map(GPU_GPUCC_PA, GPU_GPUCC_SIZE);
++
++		if (cc == 0) {
++			printf("SWEET GPU: GPUCC map failed; stopping\n");
++			return;
++		}
++		/* 200 MHz: src GPLL0_DIV (6), div 2 -> 0x602 */
++		if (!gpu_rcg_start(cc, "gmu_clk_src", GPUCC_GMU_CLK_SRC, 0x602u)) {
++			printf("SWEET GPU: gmu_clk_src did not start; stopping before the clocks\n");
++			return;
++		}
++		/* 150 MHz: src GPLL0_DIV (6), div 3 -> 0x603 */
++		if (!gpu_rcg_start(cc, "hub_clk_src", GPUCC_HUB_CLK_SRC, 0x603u)) {
++			printf("SWEET GPU: hub_clk_src did not start; stopping before the clocks\n");
++			return;
++		}
++	}
+ 	printf("SWEET GPU: level 4: enabling the GMU clocks (writes)\n");
+ 	if (!gpu_enable_clocks()) {
+ 		printf("SWEET GPU: a clock did not enable; stopping before the GMU\n");
