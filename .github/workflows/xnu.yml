@@ -39,7 +39,11 @@ jobs:
     # "The configuration 'macos-14-arm64-us-...' is not supported"). The
     # macOS 15 image carries Xcode 16 and 26 only, so the Xcode 15.4 that
     # the kernel needs is installed below.
-    runs-on: macos-15
+    # macos-15 is the 3-CPU arm64 runner, which repeatedly sat in the queue
+    # until GitHub gave up ("not acquired by Runner of type hosted" after
+    # 15 minutes on 2026-12-15). macos-15-intel is the 4-CPU/14 GB standard
+    # runner; the xnu target is cross-compiled for arm64 either way.
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
