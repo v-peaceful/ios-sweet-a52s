@@ -1,0 +1,200 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -99,6 +99,35 @@
+ #define GPUCC_HUB_CX_INT_DIV	0x011bc	/* gpu_cc_hub_cx_int_div_clk_src (RO divider) */
+ 
+ /*
++ * ---- GPUCC debug mux and GCC frequency counter -----------------------
++ * Samsung's vendor clock debug driver (drivers/clk/qcom/debugcc-yupik.c,
++ * clk-debug.c) routes the GPUCC's clocks to GCC's frequency counter,
++ * which counts them against the crystal/4 (4.8 MHz, 0x6200c). Offsets
++ * and selectors from debugcc-yupik.c (gcc_debug_mux, gpu_cc_debug_mux)
++ * and clk-debug.c (measure_clk_data, run_measurement).
++ */
++#define GPUCC_DEBUG_MUX        0x01568u    /* gpu_cc_debug_mux, bits [7:0] selector */
++#define GPUCC_DEBUG_DIV        0x010fcu    /* its post divider, bits [3:0]: divide - 1 */
++#define GPUCC_DEBUG_CBCR       0x01100u    /* its debug output branch, bit 0 */
++#define GPUCC_DEBUG_SEL_CXO    0x1bu       /* gpu_cc_debug_mux_sels: gpu_cc_cxo_clk */
++#define GPUCC_DEBUG_SEL_AHB    0x12u       /* gpu_cc_debug_mux_sels: gpu_cc_ahb_clk */
++#define GCC_DEBUG_MUX          0x62000u    /* gcc_debug_mux, bits [9:0] selector */
++#define GCC_DEBUG_DIV          0x62004u    /* its post divider, bits [3:0]: divide - 1 */
++#define GCC_DEBUG_CBCR         0x62008u    /* its debug output branch, bit 0 */
++#define GCC_DEBUG_SEL_GPUCC    0x146u      /* gcc_debug_mux_sels: gpu_cc_debug_mux */
++#define GCC_XO_DIV4_CBCR       0x6200cu    /* counter time base (crystal/4), bit 0 */
++#define GCC_MEASURE_CTL        0x62038u    /* [19:0] ticks, bit 20 run, bit 21 clear */
++#define GCC_MEASURE_STATUS     0x6203cu    /* [24:0] count, bit 25 done */
++#define GPU_MEASURE_RUN        (1u << 20)
++#define GPU_MEASURE_CLEAR      (1u << 21)
++#define GPU_MEASURE_DONE       (1u << 25)
++#define GPU_MEASURE_COUNT_MASK 0x01ffffffu
++#define GPU_MEASURE_TICKS_SHORT 0x01000u   /* ~1 ms of the 4.8 MHz time base */
++#define GPU_MEASURE_TICKS_FULL  0x20000u   /* ~27 ms */
++#define MEASURE_FAILED         0xffffffffu
++
++
++/*
+  * ---- GMU (a6xx_reg.h) -------------------------------------------------
+  * KGSL numbers these registers in 32-bit words from the GPU core base
+  * (0x3d00000). The GMU block starts 0x6a000 bytes above that base, so the
+@@ -500,6 +529,115 @@
+ }
+ 
+ /*
++ * Level 4 clock 4: positive check for gpu_cc_ahb_clk. Its CBCR (+0x1078)
++ * reads 0 before and after the enable bit is written: Linux declares it
++ * BRANCH_HALT_DELAY (write the bit, wait 10 us, no status to check) and
++ * enables its other GPU clocks the same way. The vendor clock debug
++ * driver can measure the clock instead: gpu_cc_debug_mux selects one
++ * GPUCC clock (0x12 = gpu_cc_ahb_clk, 0x1b = gpu_cc_cxo_clk), routes it
++ * through gcc_debug_mux (0x146) into gcc's frequency counter, which
++ * counts against the crystal/4 (4.8 MHz). Both muxes divide by 2 on the
++ * way (divider field = 1); the counted rate is scaled by 4.
++ */
++static uint32_t
++gpu_measure_run(vm_offset_t gcc, uint32_t ticks)
++{
++	uint32_t ctl, v = 0;
++	int i;
++
++	ctl = gpu_rd(gcc, GCC_MEASURE_CTL);
++	ctl &= ~(GPU_MEASURE_RUN | GPU_MEASURE_CLEAR | 0x000fffffu);
++	gpu_wr(gcc, GCC_MEASURE_CTL, ctl | GPU_MEASURE_CLEAR);
++	delay(1);
++	gpu_wr(gcc, GCC_MEASURE_CTL, ctl);
++	gpu_wr(gcc, GCC_MEASURE_CTL, ctl | (ticks & 0x000fffffu));
++	gpu_wr(gcc, GCC_MEASURE_CTL, ctl | (ticks & 0x000fffffu) | GPU_MEASURE_RUN);
++	for (i = 0; i < 20000; i++) {
++		v = gpu_rd(gcc, GCC_MEASURE_STATUS);
++		if (v & GPU_MEASURE_DONE) {
++			break;
++		}
++		delay(10);
++	}
++	gpu_wr(gcc, GCC_MEASURE_CTL, ctl);
++	return (v & GPU_MEASURE_DONE) ? (v & GPU_MEASURE_COUNT_MASK) : MEASURE_FAILED;
++}
++
++static uint32_t
++gpu_measure_gpucc_sel(vm_offset_t cc, vm_offset_t gcc, uint32_t sel)
++{
++	uint32_t gmux = gpu_rd(cc, GPUCC_DEBUG_MUX);
++	uint32_t gdiv = gpu_rd(cc, GPUCC_DEBUG_DIV);
++	uint32_t gcbcr = gpu_rd(cc, GPUCC_DEBUG_CBCR);
++	uint32_t mux = gpu_rd(gcc, GCC_DEBUG_MUX);
++	uint32_t div = gpu_rd(gcc, GCC_DEBUG_DIV);
++	uint32_t cbcr = gpu_rd(gcc, GCC_DEBUG_CBCR);
++	uint32_t xo4 = gpu_rd(gcc, GCC_XO_DIV4_CBCR);
++	uint32_t brief, full;
++	unsigned long long hz;
++
++	gpu_wr(cc, GPUCC_DEBUG_MUX, (gmux & ~0xffu) | (sel & 0xffu));
++	gpu_wr(cc, GPUCC_DEBUG_DIV, (gdiv & ~0xfu) | 1u);
++	gpu_wr(cc, GPUCC_DEBUG_CBCR, gcbcr | CBCR_ENABLE);
++	gpu_wr(gcc, GCC_DEBUG_MUX, (mux & ~0x3ffu) | GCC_DEBUG_SEL_GPUCC);
++	gpu_wr(gcc, GCC_DEBUG_DIV, (div & ~0xfu) | 1u);
++	gpu_wr(gcc, GCC_DEBUG_CBCR, cbcr | CBCR_ENABLE);
++	gpu_wr(gcc, GCC_XO_DIV4_CBCR, xo4 | CBCR_ENABLE);
++
++	brief = gpu_measure_run(gcc, GPU_MEASURE_TICKS_SHORT);
++	full = (brief == MEASURE_FAILED) ? MEASURE_FAILED :
++		gpu_measure_run(gcc, GPU_MEASURE_TICKS_FULL);
++
++	/* put every debug register back as it was */
++	gpu_wr(gcc, GCC_XO_DIV4_CBCR, xo4);
++	gpu_wr(gcc, GCC_DEBUG_CBCR, cbcr);
++	gpu_wr(gcc, GCC_DEBUG_DIV, div);
++	gpu_wr(gcc, GCC_DEBUG_MUX, mux);
++	gpu_wr(cc, GPUCC_DEBUG_CBCR, gcbcr);
++	gpu_wr(cc, GPUCC_DEBUG_DIV, gdiv);
++	gpu_wr(cc, GPUCC_DEBUG_MUX, gmux);
++
++	if (full == MEASURE_FAILED) {
++		return MEASURE_FAILED;
++	}
++	if (full == brief) {
++		return 0;    /* the counter did not move: the clock is off */
++	}
++	hz = ((unsigned long long)full * 10 + 15) * 4800000ull;
++	hz /= (unsigned long long)GPU_MEASURE_TICKS_FULL * 10 + 35;
++	hz *= 4ull;    /* both debug dividers are /2 */
++	return (uint32_t)hz;
++}
++
++static bool
++gpu_measure_ahb(vm_offset_t cc, vm_offset_t gcc)
++{
++	uint32_t cxo, ahb;
++
++	printf("SWEET GPU: level 4 clock 4: measuring gpucc cxo then ahb with the gcc frequency counter in 3 s\n");
++	delay(3000000);
++	cxo = gpu_measure_gpucc_sel(cc, gcc, GPUCC_DEBUG_SEL_CXO);
++	if (cxo == MEASURE_FAILED) {
++		printf("SWEET GPU: measured gpucc cxo FAILED (counter did not finish)\n");
++	} else {
++		printf("SWEET GPU: measured gpucc cxo = %u Hz (the crystal: 19200000)\n", cxo);
++	}
++	delay(3000000);
++	ahb = gpu_measure_gpucc_sel(cc, gcc, GPUCC_DEBUG_SEL_AHB);
++	if (ahb == MEASURE_FAILED) {
++		printf("SWEET GPU: measured gpucc ahb FAILED (counter did not finish); stopping before the GMU\n");
++		return false;
++	}
++	if (ahb < 1000000u) {
++		printf("SWEET GPU: measured gpucc ahb = %u Hz (not running); stopping before the GMU\n", ahb);
++		return false;
++	}
++	printf("SWEET GPU: measured gpucc ahb = %u Hz: the clock runs, whatever its CBCR +0x%05x reads\n",
++		ahb, GPUCC_AHB_CLK);
++	return true;
++}
++
++/*
+  * Level 4b: open the branch gates the GMU node lists in the device tree
+  * (gmu_clk, cxo_clk, axi_clk, memnoc_clk, ahb_clk, hub_clk, smmu_vote) plus
+  * the GPU node's snoc_dvm and hub_aon. No rate is set and no clock source is
+@@ -519,14 +657,18 @@
+ 	static const struct {
+ 		const char *name;
+ 		uint32_t    off;
++		bool        write_only;
+ 	} cc_clks[] = {
+-		{ "ahb",              GPUCC_AHB_CLK },
+-		{ "cx_gmu",           GPUCC_CX_GMU_CLK },
+-		{ "cxo",              GPUCC_CXO_CLK },
+-		{ "hlos1_vote_smmu",  GPUCC_HLOS1_VOTE_SMMU },
+-		{ "hub_aon",          GPUCC_HUB_AON_CLK },
+-		{ "hub_cx_int",       GPUCC_HUB_CX_INT_CLK },
+-		{ "cb",               GPUCC_CB_CLK },
++		/* ahb: its enable bit reads 0 even after the write (Linux gives it
++		 * BRANCH_HALT_DELAY: no status to check); gpu_measure_ahb() proves
++		 * the clock runs by measuring it. */
++		{ "ahb",              GPUCC_AHB_CLK,        true  },
++		{ "cx_gmu",           GPUCC_CX_GMU_CLK,     false },
++		{ "cxo",              GPUCC_CXO_CLK,        false },
++		{ "hlos1_vote_smmu",  GPUCC_HLOS1_VOTE_SMMU, false },
++		{ "hub_aon",          GPUCC_HUB_AON_CLK,    false },
++		{ "hub_cx_int",       GPUCC_HUB_CX_INT_CLK, false },
++		{ "cb",               GPUCC_CB_CLK,         false },
+ 	};
+ 	vm_offset_t gcc, cc;
+ 	bool all = true;
+@@ -576,7 +718,17 @@
+ 		delay(1000);
+ 		rb = gpu_rd(cc, cc_clks[i].off);
+ 		gpu_print_cbcr("gpucc", cc_clks[i].name, cc_clks[i].off, rb);
+-		all &= (rb & CBCR_ENABLE) != 0;
++		if (cc_clks[i].write_only) {
++			if (!(rb & CBCR_ENABLE)) {
++				printf("SWEET GPU: gpucc %s enable bit reads 0; on this phone the bit is write-only (Linux: BRANCH_HALT_DELAY, no status to check); proving the clock by measurement\n",
++					cc_clks[i].name);
++			}
++		} else {
++			all &= (rb & CBCR_ENABLE) != 0;
++		}
++	}
++	if (all) {
++		all = gpu_measure_ahb(cc, gcc);
+ 	}
+ 	return all;
+ }
