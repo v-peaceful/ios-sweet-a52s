@@ -1,0 +1,202 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -10,6 +10,8 @@
+  *   3  ... and read the GPUCC block (CX power domain state, branch clocks)
+  *   4  ... and power the GPU CX island and enable the clocks the GMU needs
+  *   5  ... and read the GMU's always-on counter and its status registers
++ *   6  ... and read the GPU SMMU's identification registers, the TCU hardware
++ *          version and the two TBU status registers (read-only)
+  *
+  * The GPU core (GX) is never touched. On this chip it is powered by the GMU
+  * firmware, which needs the firmware file, the SMMU and the HFI; that is
+@@ -127,6 +129,32 @@
+ #define MEASURE_FAILED         0xffffffffu
+ 
+ 
++/* ---- SMMU / TCU / TBU (this phone's device tree + arm-smmu.h) --------- */
++#define GPU_SMMU_PA		0x03da0000u	/* /soc/kgsl-smmu@3da0000 "base" */
++#define GPU_SMMU_SIZE		0x00020000u	/* GR0/GR1/context-bank window */
++#define GPU_TCU_PA		0x03dd6000u	/* "tcu-base" 0x3dd6000+0x20; */
++#define GPU_TCU_SIZE		0x00001000u	/* one page also holds the two TBU status regs */
++#define SMMU_GR0_sCR0		0x00000u
++#define SMMU_GR0_sACR		0x00010u
++#define SMMU_GR0_ID0		0x00020u
++#define SMMU_GR0_ID1		0x00024u
++#define SMMU_GR0_ID2		0x00028u
++#define SMMU_GR0_ID3		0x0002cu
++#define SMMU_GR0_ID4		0x00030u
++#define SMMU_GR0_ID5		0x00034u
++#define SMMU_GR0_ID6		0x00038u
++#define SMMU_GR0_ID7		0x0003cu
++#define SMMU_GR0_sGFSR		0x00048u
++#define SMMU_GR0_sTLBGSTATUS	0x00074u
++#define SMMU_TCU_HW_VERSION	0x00018u	/* TCU_HW_VERSION_HLOS1 (arm-smmu-qcom.c) */
++#define SMMU_TBU0_STATUS	0x00200u	/* gfx_0_tbu status-reg = 0x3dd6200 */
++#define SMMU_TBU1_STATUS	0x00208u	/* gfx_1_tbu status-reg = 0x3dd6208 */
++#define sCR0_CLIENTPD		(1u << 0)
++#define sCR0_SHCFG_MASK		(3u << 22)
++#define sACR_CACHE_LOCK		(1u << 26)
++#define sTLBGSTATUS_GSACTIVE	(1u << 0)
++
++
+ /*
+  * ---- GMU (a6xx_reg.h) -------------------------------------------------
+  * KGSL numbers these registers in 32-bit words from the GPU core base
+@@ -212,6 +240,28 @@
+ 	return gmu;
+ }
+ 
++static vm_offset_t
++gpu_map_smmu(void)
++{
++	static vm_offset_t smmu;
++
++	if (smmu == 0) {
++		smmu = ml_io_map(GPU_SMMU_PA, GPU_SMMU_SIZE);
++	}
++	return smmu;
++}
++
++static vm_offset_t
++gpu_map_tcu(void)
++{
++	static vm_offset_t tcu;
++
++	if (tcu == 0) {
++		tcu = ml_io_map(GPU_TCU_PA, GPU_TCU_SIZE);
++	}
++	return tcu;
++}
++
+ static uint32_t
+ gpu_rd(vm_offset_t base, uint32_t off)
+ {
+@@ -768,6 +818,115 @@
+ 	    gpu_rd(gmu, GMU_RPMH_CTRL));
+ }
+ 
++/* arm_smmu_id_size_to_bits() in arm-smmu.c: ID2 IAS/OAS/UBS field to bits. */
++static unsigned
++smmu_id_bits(uint32_t field)
++{
++	switch (field) {
++	case 0:
++		return 32;
++	case 1:
++		return 36;
++	case 2:
++		return 40;
++	case 3:
++		return 42;
++	case 4:
++		return 44;
++	default:
++		return 48;
++	}
++}
++
++/*
++ * Level 6: read the GPU SMMU (QSMMU-v500). Every access here is read-only.
++ *
++ * The phone's device tree gives /soc/kgsl-smmu@3da0000 as
++ * base 0x3da0000 + 0x20000, tcu-base 0x3dd6000 + 0x20, and two TBUs
++ * (gfx_0_tbu@3dd9000, gfx_1_tbu@3ddd000) whose "status-reg" properties
++ * are 0x3dd6200 and 0x3dd6208. All SMMU clocks and the CX power domain
++ * (the SMMU's vdd) were already turned on by level 4.
++ *
++ * Register offsets and field layouts are from Samsung's arm-smmu.h
++ * (ARM_SMMU_GR0_*, sCR0_*, ID0_*..ID7_*), the page arithmetic from
++ * arm-smmu.c's arm_smmu_device_cfg_probe(), and TCU_HW_VERSION_HLOS1
++ * from arm-smmu-qcom.c. Nothing is written here.
++ */
++static void
++gpu_probe_smmu(void)
++{
++	vm_offset_t smmu = gpu_map_smmu();
++	vm_offset_t tcu = gpu_map_tcu();
++	uint32_t v, id1;
++	unsigned pgshift, gr_pages;
++
++	printf("SWEET GPU: level 6: mapping SMMU 0x%08x+0x%x and TCU 0x%08x+0x%x\n",
++	    GPU_SMMU_PA, GPU_SMMU_SIZE, GPU_TCU_PA, GPU_TCU_SIZE);
++	if (smmu == 0 || tcu == 0) {
++		printf("SWEET GPU: SMMU/TCU map failed (smmu=0x%lx tcu=0x%lx)\n",
++		    (unsigned long)smmu, (unsigned long)tcu);
++		return;
++	}
++	printf("SWEET GPU: level 6: reading smmu GR0 sCR0/sACR/ID0..ID7/sGFSR/sTLBGSTATUS in 3 s\n");
++	delay(3000000);
++	v = gpu_rd(smmu, SMMU_GR0_sCR0);
++	printf("SWEET GPU: smmu sCR0 +0x%05x = 0x%08x (clientpd=%u shcfg=%u)\n",
++	    SMMU_GR0_sCR0, v, (v & sCR0_CLIENTPD) ? 1u : 0u,
++	    (v >> 22) & 3u);
++	v = gpu_rd(smmu, SMMU_GR0_sACR);
++	printf("SWEET GPU: smmu sACR +0x%05x = 0x%08x (cache_lock=%u)\n",
++	    SMMU_GR0_sACR, v, (v & sACR_CACHE_LOCK) ? 1u : 0u);
++	v = gpu_rd(smmu, SMMU_GR0_ID0);
++	printf("SWEET GPU: smmu ID0 +0x%05x = 0x%08x (s1ts=%u s2ts=%u nts=%u sms=%u numsidb=%u exids=%u numsmrg=%u)\n",
++	    SMMU_GR0_ID0, v, (v >> 30) & 1u, (v >> 29) & 1u, (v >> 28) & 1u,
++	    (v >> 27) & 1u, (v >> 9) & 0xfu, (v >> 8) & 1u, v & 0xffu);
++	id1 = gpu_rd(smmu, SMMU_GR0_ID1);
++	pgshift = (id1 & (1u << 31)) ? 16u : 12u;
++	gr_pages = 1u << (((id1 >> 28) & 7u) + 1u);
++	printf("SWEET GPU: smmu ID1 +0x%05x = 0x%08x (pagesize64k=%u numpagendxb=%u nums2cb=%u numcb=%u)\n",
++	    SMMU_GR0_ID1, id1, (id1 >> 31) & 1u, (id1 >> 28) & 7u,
++	    (id1 >> 16) & 0xffu, id1 & 0xffu);
++	printf("SWEET GPU: smmu layout: page=%uK gr_pages=%u cb0_offset=0x%05x\n",
++	    (pgshift == 16) ? 64u : 4u, gr_pages, gr_pages << pgshift);
++	v = gpu_rd(smmu, SMMU_GR0_ID2);
++	printf("SWEET GPU: smmu ID2 +0x%05x = 0x%08x (ias=%u oas=%u ubs=%u ptfs4k=%u ptfs16k=%u ptfs64k=%u vmid16=%u) ias_bits=%u pa_bits=%u\n",
++	    SMMU_GR0_ID2, v, v & 0xfu, (v >> 4) & 0xfu, (v >> 8) & 0xfu,
++	    (v >> 12) & 1u, (v >> 13) & 1u, (v >> 14) & 1u, (v >> 15) & 1u,
++	    smmu_id_bits(v & 0xfu), smmu_id_bits((v >> 4) & 0xfu));
++	printf("SWEET GPU: smmu ID3 +0x%05x = 0x%08x\n", SMMU_GR0_ID3,
++	    gpu_rd(smmu, SMMU_GR0_ID3));
++	printf("SWEET GPU: smmu ID4 +0x%05x = 0x%08x\n", SMMU_GR0_ID4,
++	    gpu_rd(smmu, SMMU_GR0_ID4));
++	printf("SWEET GPU: smmu ID5 +0x%05x = 0x%08x\n", SMMU_GR0_ID5,
++	    gpu_rd(smmu, SMMU_GR0_ID5));
++	printf("SWEET GPU: smmu ID6 +0x%05x = 0x%08x\n", SMMU_GR0_ID6,
++	    gpu_rd(smmu, SMMU_GR0_ID6));
++	v = gpu_rd(smmu, SMMU_GR0_ID7);
++	printf("SWEET GPU: smmu ID7 +0x%05x = 0x%08x (major=%u minor=%u)\n",
++	    SMMU_GR0_ID7, v, (v >> 4) & 0xfu, v & 0xfu);
++	printf("SWEET GPU: smmu sGFSR +0x%05x = 0x%08x\n", SMMU_GR0_sGFSR,
++	    gpu_rd(smmu, SMMU_GR0_sGFSR));
++	v = gpu_rd(smmu, SMMU_GR0_sTLBGSTATUS);
++	printf("SWEET GPU: smmu sTLBGSTATUS +0x%05x = 0x%08x (gsactive=%u)\n",
++	    SMMU_GR0_sTLBGSTATUS, v, (v & sTLBGSTATUS_GSACTIVE) ? 1u : 0u);
++
++	printf("SWEET GPU: level 6: reading smmu tcu version +0x%05x in 3 s\n",
++	    GPU_TCU_PA + SMMU_TCU_HW_VERSION);
++	delay(3000000);
++	v = gpu_rd(tcu, SMMU_TCU_HW_VERSION);
++	printf("SWEET GPU: smmu tcu version +0x%05x = 0x%08x (TCU_HW_VERSION_HLOS1)\n",
++	    GPU_TCU_PA + SMMU_TCU_HW_VERSION, v);
++	printf("SWEET GPU: level 6: reading the two TBU status regs +0x%05x/+0x%05x in 3 s\n",
++	    GPU_TCU_PA + SMMU_TBU0_STATUS, GPU_TCU_PA + SMMU_TBU1_STATUS);
++	delay(3000000);
++	v = gpu_rd(tcu, SMMU_TBU0_STATUS);
++	printf("SWEET GPU: smmu tbu0 status +0x%05x = 0x%08x (gfx_0_tbu; ECATS idle value is 0x1)\n",
++	    GPU_TCU_PA + SMMU_TBU0_STATUS, v);
++	v = gpu_rd(tcu, SMMU_TBU1_STATUS);
++	printf("SWEET GPU: smmu tbu1 status +0x%05x = 0x%08x (gfx_1_tbu; ECATS idle value is 0x1)\n",
++	    GPU_TCU_PA + SMMU_TBU1_STATUS, v);
++}
++
+ void
+ sweet_gpu_probe(void)
+ {
+@@ -886,6 +1045,11 @@
+ 	}
+ 	printf("SWEET GPU: level 5: reading the GMU block (no writes)\n");
+ 	gpu_probe_gmu();
++	if (level < 6) {
++		goto done;
++	}
++	printf("SWEET GPU: level 6: reading the GPU SMMU block (no writes)\n");
++	gpu_probe_smmu();
+ done:
+ 	printf("SWEET GPU: level %u done; the GPU core (GX) was not touched\n", level);
+ }
