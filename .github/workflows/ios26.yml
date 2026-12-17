@@ -1,15 +1,21 @@
 name: ios26-kernel
 
 # Builds the A52s iOS 26 (darwin-lisa / xnu-12377, plain arm64, 16 KiB pages)
-# native kernel on GitHub's Apple-silicon macos-26 runner with Xcode 26,
-# following UniXNU's own .github/workflows/macos.yml. The tree is the a52s26
-# branch: unixnu/ (UniXNU with the darwin-lisa phase-2 plain-arm64 edits),
-# device/ (a52s26 device repository with patches 0001-0005) and
-# sm7325-common/ (the sm7325 SoC stub feed).
+# native kernel on GitHub's macOS 26 runner with Xcode 26, following UniXNU's
+# own .github/workflows/macos.yml. The tree is the a52s26 branch: unixnu/
+# (UniXNU with the darwin-lisa phase-2 plain-arm64 edits), device/ (a52s26
+# device repository with patches 0001-0005) and sm7325-common/ (the sm7325
+# SoC stub feed).
 #
-# Artifacts: a52s26-kernel (kernel.macho + kernel.json + the native noctf) and
-# a52s26-logs (build logs). Download them and continue on the PC with the
-# pacstrip scan/strip, source-corecrypto seal and payload packing (ios26/tools).
+# No Homebrew: on the Intel macOS 26 runner `brew install` stalled (>15 min
+# on 2026-12-17), and the kernel step only needs tools already on the image
+# (Xcode 26.6, cmake, ninja, git, make) plus unifdef, which we build from
+# source here in seconds when it is missing. Everything else (clang, nm, ar)
+# runs through xcrun.
+#
+# Artifacts: a52s26-kernel (kernel.macho + kernel.json + native noctf) and
+# a52s26-logs (build logs). Post-process on the PC with ios26/tools/
+# finish-kernel.sh (pacstrip scan/strip + source-corecrypto seal).
 
 on:
   workflow_dispatch:
@@ -63,16 +69,6 @@ jobs:
           xcodebuild -version || true
           df -h "$GITHUB_WORKSPACE"
 
-      - name: Install host tools
-        run: |
-          # cmake and ninja come with the image. Homebrew LLVM is keg-only and stays off PATH: the
-          # driver finds it for the archive builders, and everything else uses Xcode's clang.
-          brew install llvm lld mtools dtc
-          if ! command -v unifdef >/dev/null; then
-            brew install unifdef
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
-          fi
-
       - name: Select Xcode 26
         id: xcode
         run: |
@@ -93,15 +89,34 @@ jobs:
           DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphoneos --find mig
           DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphoneos --find iig || true
 
+      - name: Prepare host tools (no Homebrew)
+        run: |
+          set -euo pipefail
+          if ! command -v unifdef >/dev/null 2>&1; then
+            echo "unifdef not on PATH; building it from source"
+            git clone --depth 1 https://github.com/fanf2/unifdef.git "$RUNNER_TEMP/unifdef-src"
+            make -C "$RUNNER_TEMP/unifdef-src" -j"$(sysctl -n hw.ncpu)" unifdef
+            echo "$RUNNER_TEMP/unifdef-src" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/unifdef-src:$PATH"
+          fi
+          command -v unifdef
+          # The image ships keg-only Homebrew LLVM 20 at .../opt/llvm@20; UniXNU looks for .../opt/llvm/bin.
+          for base in /usr/local/opt /opt/homebrew/opt; do
+            if [ -d "$base/llvm@20" ] && [ ! -e "$base/llvm" ]; then
+              sudo ln -sfn "$base/llvm@20" "$base/llvm"
+            fi
+          done
+          ls -la /usr/local/opt/llvm/bin 2>/dev/null | head -8 || true
+
       - name: Check tools
         run: |
           missing=0
-          for tool in git make clang cmake ninja unifdef mformat mcopy dtc xcodebuild; do
+          for tool in git make clang cmake ninja unifdef xcodebuild; do
             path=$(command -v "$tool" || true)
-            printf '%-10s %s\n' "$tool" "${path:-MISSING}"
+            printf '%-12s %s\n' "$tool" "${path:-MISSING}"
             [ -n "$path" ] || missing=1
           done
-          ls -la "$(brew --prefix llvm)/bin/clang"
+          clang --version | head -2
           exit "$missing"
 
       - name: Build kernel
