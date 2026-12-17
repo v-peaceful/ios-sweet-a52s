@@ -1,0 +1,159 @@
+name: ios26-kernel
+
+# Builds the A52s iOS 26 (darwin-lisa / xnu-12377, plain arm64, 16 KiB pages)
+# native kernel on GitHub's Apple-silicon macos-26 runner with Xcode 26,
+# following UniXNU's own .github/workflows/macos.yml. The tree is the a52s26
+# branch: unixnu/ (UniXNU with the darwin-lisa phase-2 plain-arm64 edits),
+# device/ (a52s26 device repository with patches 0001-0005) and
+# sm7325-common/ (the sm7325 SoC stub feed).
+#
+# Artifacts: a52s26-kernel (kernel.macho + kernel.json + the native noctf) and
+# a52s26-logs (build logs). Download them and continue on the PC with the
+# pacstrip scan/strip, source-corecrypto seal and payload packing (ios26/tools).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios26-kernel-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    # macos-26 is the Apple-silicon runner with the Xcode 26 line (as pinned in
+    # UniXNU's macos.yml); the target is cross-compiled for plain arm64.
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - name: Check out the a52s26 tree
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Report the runner toolchain
+        run: |
+          sw_vers
+          uname -m
+          ls -d /Applications/Xcode_*.app || true
+          xcode-select -p
+          xcodebuild -version || true
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Install host tools
+        run: |
+          # cmake and ninja come with the image. Homebrew LLVM is keg-only and stays off PATH: the
+          # driver finds it for the archive builders, and everything else uses Xcode's clang.
+          brew install llvm lld mtools dtc
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Select Xcode 26
+        id: xcode
+        run: |
+          # Prefer Xcode 26.6 like UniXNU's macos.yml; if the image carries another 26.x, use the newest.
+          app=/Applications/Xcode_26.6.app
+          if [ ! -d "$app" ]; then
+            app=""
+            for cand in /Applications/Xcode_26*.app; do
+              [ -d "$cand" ] || continue
+              if [ -z "$app" ] || [ "$(basename "$cand")" \> "$(basename "$app")" ]; then app="$cand"; fi
+            done
+          fi
+          [ -n "$app" ] && [ -d "$app" ] || { echo "::error::no Xcode 26 found"; exit 1; }
+          echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
+          echo "Using $app"
+          DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -version
+          DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphoneos --show-sdk-version
+          DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphoneos --find mig
+          DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphoneos --find iig || true
+
+      - name: Check tools
+        run: |
+          missing=0
+          for tool in git make clang cmake ninja unifdef mformat mcopy dtc xcodebuild; do
+            path=$(command -v "$tool" || true)
+            printf '%-10s %s\n' "$tool" "${path:-MISSING}"
+            [ -n "$path" ] || missing=1
+          done
+          ls -la "$(brew --prefix llvm)/bin/clang"
+          exit "$missing"
+
+      - name: Build kernel
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_DEVICE: ${{ github.workspace }}/device
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/unixnu"
+          JOBS="$(sysctl -n hw.ncpu)"
+          echo "device: $UNIXNU_DEVICE; jobs: $JOBS"
+          cat "$UNIXNU_DEVICE/feeds.toml"
+          ./unixnu defconfig a52s26_defconfig -D "$UNIXNU_DEVICE"
+          ./unixnu tree -D "$UNIXNU_DEVICE"
+          ./unixnu build kernel --skip-prelink -D "$UNIXNU_DEVICE" -j "$JOBS"
+
+      - name: Stage kernel artifact
+        id: kernel
+        if: always()
+        run: |
+          set -euo pipefail
+          WORK="$GITHUB_WORKSPACE/unixnu/out/a52s26/ipados-26.5.2-23F84/a52s26"
+          OUT="$RUNNER_TEMP/kernel-artifact"
+          rm -rf "$OUT"
+          mkdir -p "$OUT/logs"
+          for f in \
+            "$WORK/kernel/kernel.macho" \
+            "$WORK/kernel/kernel.json" \
+            "$WORK/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf" \
+            "$WORK/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped"; do
+            if [ -f "$f" ]; then
+              cp -f "$f" "$OUT/$(basename "$f")"
+              ls -l "$OUT/$(basename "$f")"
+            else
+              echo "not present: $f"
+            fi
+          done
+          if [ -d "$WORK/logs" ]; then
+            find "$WORK/logs" -maxdepth 1 -name '*.log' -size -64M -exec cp -f {} "$OUT/logs/" \;
+          fi
+          (cd "$OUT" && sha256sum * 2>/dev/null || true)
+          if [ -f "$WORK/kernel/kernel.macho" ]; then
+            echo "kernel_present=1" >> "$GITHUB_OUTPUT"
+            file "$OUT/kernel.macho"
+          else
+            echo "kernel_present=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload kernel artifact
+        if: always() && steps.kernel.outputs.kernel_present == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: a52s26-kernel
+          path: ${{ runner.temp }}/kernel-artifact/**
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload logs artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a52s26-logs
+          path: ${{ runner.temp }}/kernel-artifact/logs/*.log
+          if-no-files-found: warn
+          retention-days: 7
