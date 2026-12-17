@@ -13,6 +13,15 @@ name: ios26-kernel
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label (macos-26-intel is the Intel 4-CPU macOS 26 image with Xcode 26.6; the arm64 macos-26 pool was not acquired)"
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-26
+          - macos-15-intel
+        default: macos-26-intel
 
 permissions:
   contents: read
@@ -32,9 +41,10 @@ defaults:
 
 jobs:
   build:
-    # macos-26 is the Apple-silicon runner with the Xcode 26 line (as pinned in
-    # UniXNU's macos.yml); the target is cross-compiled for plain arm64.
-    runs-on: macos-26
+    # macos-26-intel: the macOS 26 image with Xcode 26.6 (the target is
+    # cross-compiled for plain arm64 either way). The arm64 macos-26 label is
+    # offered as an input too, but it sat 15 min unacquired on 2026-12-17.
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 240
     steps:
       - name: Check out the a52s26 tree
