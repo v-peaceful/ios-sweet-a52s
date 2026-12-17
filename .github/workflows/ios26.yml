@@ -129,9 +129,9 @@ jobs:
           JOBS="$(sysctl -n hw.ncpu)"
           echo "device: $UNIXNU_DEVICE; jobs: $JOBS"
           cat "$UNIXNU_DEVICE/feeds.toml"
-          ./unixnu defconfig a52s26_defconfig -D "$UNIXNU_DEVICE"
-          ./unixnu tree -D "$UNIXNU_DEVICE"
-          ./unixnu build kernel --skip-prelink -D "$UNIXNU_DEVICE" -j "$JOBS"
+          python3 unixnu defconfig a52s26_defconfig -D "$UNIXNU_DEVICE"
+          python3 unixnu tree -D "$UNIXNU_DEVICE"
+          python3 unixnu build kernel --skip-prelink -D "$UNIXNU_DEVICE" -j "$JOBS"
 
       - name: Stage kernel artifact
         id: kernel
